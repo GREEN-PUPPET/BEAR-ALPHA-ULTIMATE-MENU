@@ -1,0 +1,740 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local guiName = "BearAlphaUltimateGui"
+local DISCORD_LINK = "discordapp.com/users/1199805026722398421"
+local TELEPORT_SCRIPT_URL = "https://raw.githubusercontent.com/GREEN-PUPPET/Bear-alpha-voter/main/Bear-alpha-voter-V2"
+
+-- ===== Settings =====
+local CONFIG = {
+	EspRefreshInterval = 0.5,
+	HitboxRefreshInterval = 0.25,
+	BringInterval = 0.15,
+	WireInterval = 0.25,
+	WireMaxDistance = 35,
+}
+
+-- ===== Cleanup of old instances =====
+local function destroyOld(parent)
+	pcall(function()
+		local old = parent:FindFirstChild(guiName)
+		if old then
+			old:Destroy()
+		end
+	end)
+end
+
+destroyOld(CoreGui)
+destroyOld(playerGui)
+if typeof(gethui) == "function" then
+	local ok, hui = pcall(gethui)
+	if ok and typeof(hui) == "Instance" then
+		destroyOld(hui)
+	end
+end
+
+-- ===== State =====
+local hitboxSize = 5 -- default / normal-ish starting value (slider lets you adjust up to 30)
+local hitboxEnabled = false
+local bringSurvivorsEnabled = false
+local autoWireEnabled = false
+local infStaminaEnabled = false
+local playerEspEnabled = false
+local puzzleEspEnabled = false
+
+local originalHitboxes = {} -- [BasePart] = { Size = Vector3, Transparency = number, CanCollide = boolean, Massless = boolean }
+
+-- ===== ESP Storage =====
+local espStorage = Instance.new("Folder")
+espStorage.Name = "BearUltimateEspStorage"
+espStorage.Parent = (typeof(gethui) == "function" and pcall(gethui) and gethui()) or CoreGui
+
+local playerEspCache = {}
+local puzzleEspCache = {}
+
+local ESP_COLORS = {
+	Bear = Color3.fromRGB(255, 50, 50),
+	Survivor = Color3.fromRGB(55, 145, 255),
+	Waiting = Color3.fromRGB(245, 245, 245),
+	Puzzle = Color3.fromRGB(255, 225, 65),
+	Cheese = Color3.fromRGB(255, 175, 35),
+	Altar = Color3.fromRGB(185, 85, 255),
+	TV = Color3.fromRGB(55, 235, 255),
+}
+
+-- ===== Role Detection =====
+local function getPlayerRole(plr)
+	if plr.Team then
+		local tName = string.lower(plr.Team.Name)
+		if string.find(tName, "bear", 1, true) or string.find(tName, "killer", 1, true) then
+			return "Bear", ESP_COLORS.Bear
+		elseif string.find(tName, "survivor", 1, true) or string.find(tName, "alive", 1, true) then
+			return "Survivor", ESP_COLORS.Survivor
+		elseif string.find(tName, "lobby", 1, true) or string.find(tName, "wait", 1, true) or string.find(tName, "spectat", 1, true) then
+			return "Waiting", ESP_COLORS.Waiting
+		end
+	end
+
+	local char = plr.Character
+	local roleAttr = plr:GetAttribute("Role") or plr:GetAttribute("Team") or (char and (char:GetAttribute("Role") or char:GetAttribute("Team")))
+	if typeof(roleAttr) == "string" then
+		local r = string.lower(roleAttr)
+		if string.find(r, "bear", 1, true) then
+			return "Bear", ESP_COLORS.Bear
+		elseif string.find(r, "survivor", 1, true) then
+			return "Survivor", ESP_COLORS.Survivor
+		elseif string.find(r, "wait", 1, true) or string.find(r, "lobby", 1, true) then
+			return "Waiting", ESP_COLORS.Waiting
+		end
+	end
+
+	if char then
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hum and hum.MaxHealth > 150 then
+			return "Bear", ESP_COLORS.Bear
+		end
+		for _, child in ipairs(char:GetChildren()) do
+			local lower = string.lower(child.Name)
+			if string.find(lower, "bear", 1, true) or string.find(lower, "slash", 1, true) or string.find(lower, "kill", 1, true) then
+				return "Bear", ESP_COLORS.Bear
+			end
+		end
+
+		local hrp = char:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			for _, spawn in ipairs(workspace:GetDescendants()) do
+				if spawn:IsA("SpawnLocation") and (spawn.Position - hrp.Position).Magnitude <= 95 then
+					return "Waiting", ESP_COLORS.Waiting
+				end
+			end
+		end
+
+		return "Survivor", ESP_COLORS.Survivor
+	end
+
+	return "Waiting", ESP_COLORS.Waiting
+end
+
+-- ===== BEAR: Hitbox Expander (Survivor side) =====
+local function restoreHitboxPart(part)
+	local saved = originalHitboxes[part]
+	if saved then
+		pcall(function()
+			if part and part.Parent then
+				part.Size = saved.Size
+				part.Transparency = saved.Transparency
+				part.CanCollide = saved.CanCollide
+				part.Massless = saved.Massless
+			end
+		end)
+		originalHitboxes[part] = nil
+	end
+end
+
+local function clearAllHitboxes()
+	for part in pairs(originalHitboxes) do
+		restoreHitboxPart(part)
+	end
+end
+
+local function updateSurvivorHitboxes()
+	if not hitboxEnabled then
+		clearAllHitboxes()
+		return
+	end
+
+	local activeTargets = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player then
+			local role = getPlayerRole(plr)
+			local char = plr.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+			if role == "Survivor" and hrp and hrp:IsA("BasePart") and hum and hum.Health > 0 then
+				activeTargets[hrp] = true
+				if not originalHitboxes[hrp] then
+					originalHitboxes[hrp] = {
+						Size = hrp.Size,
+						Transparency = hrp.Transparency,
+						CanCollide = hrp.CanCollide,
+						Massless = hrp.Massless,
+					}
+				end
+
+				pcall(function()
+					hrp.Size = Vector3.new(hitboxSize, hitboxSize, hitboxSize)
+					hrp.Transparency = 0.75
+					hrp.CanCollide = false
+					hrp.Massless = true
+				end)
+			end
+		end
+	end
+
+	for part in pairs(originalHitboxes) do
+		if not activeTargets[part] then
+			restoreHitboxPart(part)
+		end
+	end
+end
+
+-- ===== BEAR: Bring All Survivors =====
+local function bringAllSurvivorsStep()
+	if not bringSurvivorsEnabled then
+		return
+	end
+
+	local myChar = player.Character
+	local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+	if not myHrp then
+		return
+	end
+
+	local targetCFrame = myHrp.CFrame * CFrame.new(0, 0, -4)
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player and getPlayerRole(plr) == "Survivor" then
+			local char = plr.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hrp and hrp:IsA("BasePart") and hum and hum.Health > 0 then
+				pcall(function()
+					hrp.AssemblyLinearVelocity = Vector3.zero
+					hrp.CFrame = targetCFrame
+				end)
+			end
+		end
+	end
+end
+
+-- ===== SURVIVOR: Auto Wire Puzzle =====
+local function isWireObject(obj)
+	if not obj or not obj.Parent then
+		return false
+	end
+	local lower = string.lower(obj.Name)
+	local parentLower = obj.Parent and string.lower(obj.Parent.Name) or ""
+	return string.find(lower, "wire", 1, true)
+		or string.find(parentLower, "wire", 1, true)
+		or string.find(lower, "fuse", 1, true)
+		or string.find(parentLower, "fuse", 1, true)
+end
+
+local function getWirePosition(obj)
+	if obj:IsA("BasePart") then
+		return obj.Position
+	elseif obj:IsA("Model") then
+		local pivot = obj:GetPivot()
+		return pivot.Position
+	elseif obj.Parent then
+		if obj.Parent:IsA("BasePart") then
+			return obj.Parent.Position
+		elseif obj.Parent:IsA("Model") then
+			return obj.Parent:GetPivot().Position
+		end
+	end
+	return nil
+end
+
+local function autoWireStep()
+	if not autoWireEnabled then
+		return
+	end
+
+	local char = player.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return
+	end
+
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and isWireObject(desc) then
+			local pos = getWirePosition(desc)
+			if not pos or (hrp.Position - pos).Magnitude <= (desc.MaxActivationDistance + CONFIG.WireMaxDistance) then
+				pcall(function()
+					fireproximityprompt(desc)
+				end)
+			end
+		elseif desc:IsA("ClickDetector") and isWireObject(desc) then
+			local pos = getWirePosition(desc)
+			if not pos or (hrp.Position - pos).Magnitude <= (desc.MaxActivationDistance + CONFIG.WireMaxDistance) then
+				pcall(function()
+					fireclickdetector(desc)
+				end)
+			end
+		end
+	end
+end
+
+-- ===== SURVIVOR: Infinite Stamina =====
+local function applyStaminaBoost(char)
+	if not infStaminaEnabled or not char then
+		return
+	end
+
+	pcall(function()
+		char:SetAttribute("Stamina", 100)
+		char:SetAttribute("MaxStamina", 100)
+		player:SetAttribute("Stamina", 100)
+		player:SetAttribute("MaxStamina", 100)
+	end)
+
+	for _, desc in ipairs(char:GetDescendants()) do
+		if desc:IsA("NumberValue") or desc:IsA("IntValue") then
+			local n = string.lower(desc.Name)
+			if string.find(n, "stamina", 1, true) or string.find(n, "energy", 1, true) then
+				pcall(function()
+					if string.find(n, "max", 1, true) then
+						desc.Value = 100
+					else
+						desc.Value = desc.Value < 100 and 100 or desc.Value
+					end
+				end)
+			end
+		end
+	end
+end
+
+-- ===== ESP System =====
+local function clearPlayerEsp()
+	for plr, entry in pairs(playerEspCache) do
+		if entry.highlight then entry.highlight:Destroy() end
+		if entry.billboard then entry.billboard:Destroy() end
+		playerEspCache[plr] = nil
+	end
+end
+
+local function updatePlayerEsp()
+	if not playerEspEnabled then
+		clearPlayerEsp()
+		return
+	end
+
+	for plr, entry in pairs(playerEspCache) do
+		if not plr.Parent then
+			if entry.highlight then entry.highlight:Destroy() end
+			if entry.billboard then entry.billboard:Destroy() end
+			playerEspCache[plr] = nil
+		end
+	end
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player then
+			local char = plr.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local head = char and (char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart"))
+
+			if char and hum and head and hum.Health > 0 then
+				local entry = playerEspCache[plr]
+				if not entry then
+					local hl = Instance.new("Highlight")
+					hl.Name = "BearPlayerHL"
+					hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+					hl.FillTransparency = 0.55
+					hl.OutlineTransparency = 0
+					hl.Parent = espStorage
+
+					local bb = Instance.new("BillboardGui")
+					bb.Name = "BearPlayerBB"
+					bb.Size = UDim2.fromOffset(170, 34)
+					bb.StudsOffset = Vector3.new(0, 2.6, 0)
+					bb.AlwaysOnTop = true
+					bb.Parent = espStorage
+
+					local lbl = Instance.new("TextLabel")
+					lbl.Size = UDim2.fromScale(1, 1)
+					lbl.BackgroundTransparency = 1
+					lbl.Font = Enum.Font.GothamBold
+					lbl.TextSize = 12
+					lbl.TextStrokeTransparency = 0.25
+					lbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+					lbl.Parent = bb
+
+					entry = { highlight = hl, billboard = bb, label = lbl }
+					playerEspCache[plr] = entry
+				end
+
+				local roleName, color = getPlayerRole(plr)
+				entry.highlight.Adornee = char
+				entry.highlight.FillColor = color
+				entry.highlight.OutlineColor = color
+
+				entry.billboard.Adornee = head
+				entry.label.TextColor3 = color
+				entry.label.Text = string.format("%s [%s]\nHP: %d / %d", plr.DisplayName, roleName, math.floor(hum.Health), math.floor(hum.MaxHealth))
+			else
+				local entry = playerEspCache[plr]
+				if entry then
+					entry.highlight.Adornee = nil
+					entry.billboard.Adornee = nil
+				end
+			end
+		end
+	end
+end
+
+local function classifyPuzzleObject(obj)
+	local ancestorModel = obj:FindFirstAncestorOfClass("Model")
+	if ancestorModel and ancestorModel:FindFirstChildOfClass("Humanoid") then
+		return nil
+	end
+
+	local lower = string.lower(obj.Name)
+	local parentLower = obj.Parent and string.lower(obj.Parent.Name) or ""
+
+	if string.find(lower, "tv", 1, true) or string.find(lower, "television", 1, true) or string.find(lower, "monitor", 1, true) then
+		if obj:IsA("BasePart") or obj:IsA("Model") then
+			if obj:IsA("BasePart") and math.max(obj.Size.X, obj.Size.Y, obj.Size.Z) > 25 then
+				return nil
+			end
+			return "TV Puzzle", ESP_COLORS.TV
+		end
+	end
+
+	if string.find(lower, "altar", 1, true) or string.find(parentLower, "altar", 1, true) then
+		if obj:IsA("Model") or obj:IsA("BasePart") then
+			return "Altar", ESP_COLORS.Altar
+		end
+	end
+
+	if string.find(lower, "cheese", 1, true) then
+		if obj:IsA("Model") or obj:IsA("BasePart") then
+			return "Cheese", ESP_COLORS.Cheese
+		end
+	end
+
+	if string.find(lower, "wire", 1, true)
+		or string.find(lower, "puzzle", 1, true)
+		or string.find(lower, "keypad", 1, true)
+		or string.find(lower, "fuse", 1, true)
+		or string.find(lower, "lever", 1, true)
+		or string.find(lower, "generator", 1, true) then
+		if obj:IsA("Model") or obj:IsA("BasePart") then
+			return "Puzzle", ESP_COLORS.Puzzle
+		end
+	end
+
+	if obj:IsA("ClickDetector") or obj:IsA("ProximityPrompt") then
+		local target = obj.Parent
+		if target and (target:IsA("BasePart") or target:IsA("Model")) then
+			local tLower = string.lower(target.Name)
+			if not string.find(tLower, "door", 1, true) and not string.find(tLower, "vote", 1, true) then
+				return "Puzzle", ESP_COLORS.Puzzle
+			end
+		end
+	end
+
+	return nil
+end
+
+local function clearPuzzleEsp()
+	for obj, entry in pairs(puzzleEspCache) do
+		if entry.highlight then entry.highlight:Destroy() end
+		if entry.billboard then entry.billboard:Destroy() end
+		puzzleEspCache[obj] = nil
+	end
+end
+
+local function updatePuzzleEsp()
+	if not puzzleEspEnabled then
+		clearPuzzleEsp()
+		return
+	end
+
+	for obj, entry in pairs(puzzleEspCache) do
+		if not obj or not obj.Parent then
+			if entry.highlight then entry.highlight:Destroy() end
+			if entry.billboard then entry.billboard:Destroy() end
+			puzzleEspCache[obj] = nil
+		end
+	end
+
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		local labelText, color = classifyPuzzleObject(desc)
+		if labelText then
+			local target = (desc:IsA("ClickDetector") or desc:IsA("ProximityPrompt")) and desc.Parent or desc
+			local parentModel = target:FindFirstAncestorOfClass("Model")
+			if parentModel and puzzleEspCache[parentModel] then
+				continue
+			end
+
+			local adorneePart = target:IsA("BasePart") and target or (target:IsA("Model") and (target.PrimaryPart or target:FindFirstChildWhichIsA("BasePart", true)))
+			if adorneePart and not puzzleEspCache[target] then
+				local hl = Instance.new("Highlight")
+				hl.Name = "BearPuzzleHL"
+				hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				hl.FillColor = color
+				hl.OutlineColor = color
+				hl.FillTransparency = 0.5
+				hl.OutlineTransparency = 0
+				hl.Adornee = target
+				hl.Parent = espStorage
+
+				local bb = Instance.new("BillboardGui")
+				bb.Name = "BearPuzzleBB"
+				bb.Size = UDim2.fromOffset(120, 22)
+				bb.StudsOffset = Vector3.new(0, 1.5, 0)
+				bb.AlwaysOnTop = true
+				bb.Adornee = adorneePart
+				bb.Parent = espStorage
+
+				local lbl = Instance.new("TextLabel")
+				lbl.Size = UDim2.fromScale(1, 1)
+				lbl.BackgroundTransparency = 1
+				lbl.Font = Enum.Font.GothamBold
+				lbl.TextSize = 11
+				lbl.TextColor3 = color
+				lbl.TextStrokeTransparency = 0.25
+				lbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+				lbl.Text = labelText
+				lbl.Parent = bb
+
+				puzzleEspCache[target] = { highlight = hl, billboard = bb, label = lbl }
+			end
+		end
+	end
+end
+
+-- ===== Load Rayfield =====
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local Window = Rayfield:CreateWindow({
+	Name = "Bear alpha ultimate GUI",
+	LoadingTitle = "Bear alpha ultimate GUI",
+	LoadingSubtitle = "BEAR • SURVIVOR • ESP • Map vote",
+	ConfigurationSaving = {
+		Enabled = false,
+		FolderName = "BearAlphaUltimate",
+		FileName = "Config"
+	},
+	Discord = {
+		Enabled = false,
+		Invite = "",
+		RememberJoins = false
+	},
+	KeySystem = false
+})
+
+pcall(function()
+	for _, g in ipairs(CoreGui:GetChildren()) do
+		if g:IsA("ScreenGui") and g.Name == "Rayfield" then
+			g.Name = guiName
+		end
+	end
+end)
+
+-- ===== Tabs =====
+local BearTab = Window:CreateTab("BEAR", 4483362458)
+local SurvivorTab = Window:CreateTab("SURVIVOR", 4483362458)
+local EspTab = Window:CreateTab("ESP", 4483362458)
+local MapVoteTab = Window:CreateTab("Map vote", 4483362458)
+
+-- BEAR Tab
+BearTab:CreateSlider({
+	Name = "Hitbox size",
+	Range = { 2, 30 },
+	Increment = 1,
+	Suffix = " studs",
+	CurrentValue = hitboxSize,
+	Flag = "SurvivorHitboxSize",
+	Callback = function(Value)
+		hitboxSize = Value
+		if hitboxEnabled then
+			pcall(updateSurvivorHitboxes)
+		end
+	end
+})
+
+BearTab:CreateToggle({
+	Name = "Enable Survivor Hitbox",
+	CurrentValue = false,
+	Flag = "SurvivorHitboxToggle",
+	Callback = function(Value)
+		hitboxEnabled = Value
+		pcall(updateSurvivorHitboxes)
+	end
+})
+
+BearTab:CreateToggle({
+	Name = "Bring all survivors",
+	CurrentValue = false,
+	Flag = "BringAllSurvivorsToggle",
+	Callback = function(Value)
+		bringSurvivorsEnabled = Value
+	end
+})
+
+-- SURVIVOR Tab
+SurvivorTab:CreateToggle({
+	Name = "Auto wire puzzle",
+	CurrentValue = false,
+	Flag = "AutoWirePuzzleToggle",
+	Callback = function(Value)
+		autoWireEnabled = Value
+	end
+})
+
+SurvivorTab:CreateToggle({
+	Name = "Infinite stamina",
+	CurrentValue = false,
+	Flag = "InfiniteStaminaToggle",
+	Callback = function(Value)
+		infStaminaEnabled = Value
+		if infStaminaEnabled and player.Character then
+			applyStaminaBoost(player.Character)
+		end
+	end
+})
+
+-- ESP Tab
+EspTab:CreateToggle({
+	Name = "Bear/survival esp",
+	CurrentValue = false,
+	Flag = "BearSurvivorEspToggle",
+	Callback = function(Value)
+		playerEspEnabled = Value
+		pcall(updatePlayerEsp)
+	end
+})
+
+EspTab:CreateToggle({
+	Name = "Puzzle esp",
+	CurrentValue = false,
+	Flag = "PuzzleEspToggle",
+	Callback = function(Value)
+		puzzleEspEnabled = Value
+		pcall(updatePuzzleEsp)
+	end
+})
+
+-- Map vote Tab
+MapVoteTab:CreateButton({
+	Name = "Teleport script",
+	Callback = function()
+		local okFetch, source = pcall(function()
+			return game:HttpGet(TELEPORT_SCRIPT_URL)
+		end)
+
+		if not okFetch or type(source) ~= "string" or source == "" then
+			warn("[BEAR] Failed to fetch Teleport script:", source)
+			Rayfield:Notify({
+				Title = "Teleport script",
+				Content = "Failed to fetch script from GitHub.",
+				Duration = 4
+			})
+			return
+		end
+
+		local fn, compileErr = loadstring(source)
+		if not fn then
+			warn("[BEAR] Failed to compile Teleport script:", compileErr)
+			Rayfield:Notify({
+				Title = "Teleport script",
+				Content = "Failed to load script code.",
+				Duration = 4
+			})
+			return
+		end
+
+		local okRun, runErr = pcall(fn)
+		if not okRun then
+			warn("[BEAR] Teleport script runtime error:", runErr)
+			Rayfield:Notify({
+				Title = "Teleport script",
+				Content = "Runtime error executing Teleport script.",
+				Duration = 4
+			})
+			return
+		end
+
+		Rayfield:Notify({
+			Title = "Teleport script",
+			Content = "Executed Bear-alpha-voter-V2.",
+			Duration = 3
+		})
+	end
+})
+
+MapVoteTab:CreateButton({
+	Name = "Copy Discord Link",
+	Callback = function()
+		local clip = setclipboard or toclipboard
+		if typeof(clip) == "function" and pcall(clip, DISCORD_LINK) then
+			Rayfield:Notify({
+				Title = "Discord",
+				Content = "Copied: " .. DISCORD_LINK,
+				Duration = 3
+			})
+		end
+	end
+})
+
+-- ===== Background Loops =====
+local function isGuiActive()
+	return espStorage ~= nil and espStorage.Parent ~= nil
+end
+
+player.CharacterAdded:Connect(function(char)
+	if infStaminaEnabled then
+		task.wait(0.2)
+		applyStaminaBoost(char)
+	end
+end)
+
+RunService.Heartbeat:Connect(function()
+	if not isGuiActive() then
+		return
+	end
+	if infStaminaEnabled and player.Character then
+		applyStaminaBoost(player.Character)
+	end
+end)
+
+task.spawn(function()
+	while isGuiActive() do
+		if bringSurvivorsEnabled then
+			pcall(bringAllSurvivorsStep)
+		end
+		task.wait(CONFIG.BringInterval)
+	end
+end)
+
+task.spawn(function()
+	while isGuiActive() do
+		if hitboxEnabled then
+			pcall(updateSurvivorHitboxes)
+		elseif next(originalHitboxes) ~= nil then
+			clearAllHitboxes()
+		end
+		task.wait(CONFIG.HitboxRefreshInterval)
+	end
+	clearAllHitboxes()
+end)
+
+task.spawn(function()
+	while isGuiActive() do
+		if autoWireEnabled then
+			pcall(autoWireStep)
+		end
+		task.wait(CONFIG.WireInterval)
+	end
+end)
+
+task.spawn(function()
+	while isGuiActive() do
+		if playerEspEnabled then
+			pcall(updatePlayerEsp)
+		end
+		if puzzleEspEnabled then
+			pcall(updatePuzzleEsp)
+		end
+		task.wait(CONFIG.EspRefreshInterval)
+	end
+	clearPlayerEsp()
+	clearPuzzleEsp()
+end)
