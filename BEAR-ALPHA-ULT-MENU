@@ -1,4 +1,4 @@
--- Bear Alpha Ultimate GUI (revised + bug fixes + module-based infinite stamina)
+-- Bear Alpha Ultimate GUI (revised)
 -- Nothing in the name lists below (teams, roles, puzzle words) was verified against the live game.
 -- Debug tab -> "Dump diagnostics" shows what the game really uses; then edit CONFIG, ROLE_WORDS, PUZZLE_RULES, WIRE_WORDS.
 
@@ -22,19 +22,20 @@ local CONFIG = {
 	EspRefreshInterval = 0.5,
 	HitboxRefreshInterval = 0.25,
 	BringInterval = 0.15,
-	WireInterval = 0.1, -- [FIX] Auto wire fires aggressively (focused single-target flow)
+	WireInterval = 0.25,
 
+	-- Auto wire: extra studs allowed beyond a prompt's own MaxActivationDistance, and minimum seconds between fires per prompt.
 	WireRangeSlack = 4,
-	WirePromptCooldown = 0.0, -- [FIX] Per-prompt cooldown removed; focused flow decides timing
+	WirePromptCooldown = 0.75,
+	WireClickIgnoreRange = true, -- the working Alpha Gui script clicks wire detectors with no range check
 
-	-- Stamina (module-based; see findSprintModule)
-	StaminaModuleSearchInterval = 5, -- seconds between re-searches if the module isn't found / is stale
+	StaminaInterval = 0.5,
 
 	-- Puzzle ESP (tunable limits, not game-derived)
 	PuzzleMaxPartSize = 25,
 	PuzzleMaxEntries = 40,
-	PuzzleMaxHighlights = 10,
-	AncestorDepth = 3,
+	PuzzleMaxHighlights = 10, -- Roblox renders at most 31 Highlights at once; players use the rest
+	AncestorDepth = 3, -- how many parent names above a prompt/detector are read when classifying it
 
 	-- Role detection
 	UseSpawnProximityFallback = true,
@@ -84,7 +85,7 @@ if typeof(env[SHUTDOWN_KEY]) == "function" then
 end
 for _, parent in ipairs({ CoreGui, playerGui, guiContainer }) do
 	destroyNamed(parent, guiName)
-	destroyNamed(parent, legacyStorageName)
+	destroyNamed(parent, legacyStorageName) -- also stops the loops of the previous version of this script
 end
 
 -- ===== Load Rayfield =====
@@ -100,7 +101,6 @@ local rayfieldGui
 -- ===== Executor capabilities =====
 local fireProximity = typeof(fireproximityprompt) == "function" and fireproximityprompt or nil
 local fireClick = typeof(fireclickdetector) == "function" and fireclickdetector or nil
-local getLoadedModules = typeof(getloadedmodules) == "function" and getloadedmodules or nil
 
 -- ===== State =====
 local running = true
@@ -114,17 +114,12 @@ local infStaminaEnabled = false
 local playerEspEnabled = false
 local puzzleEspEnabled = false
 
-local originalHitboxes = {}
-local originalHold = setmetatable({}, { __mode = "k" })
-
--- [FIX] Focused auto wire state: one target at a time, hammered until it goes away.
-local currentWireTarget = nil
-local currentWireTargetKind = nil
-local currentWireTargetSince = 0
-
--- [FIX] Module-based infinite stamina state.
-local sprintModule = nil
-local sprintModuleLastSearch = 0
+local originalHitboxes = {} -- [BasePart] = { Size, Transparency, CanCollide, Massless }
+local originalHold = setmetatable({}, { __mode = "k" }) -- [ProximityPrompt] = original HoldDuration
+local lastFired = setmetatable({}, { __mode = "k" }) -- [ProximityPrompt | ClickDetector] = os.clock()
+local sprintModule = nil -- the game's sprint module table, found through getloadedmodules
+local nextSprintSearch = 0
+local sprintNotified = false
 
 local warned = {}
 
@@ -156,8 +151,8 @@ local espStorage = Instance.new("Folder")
 espStorage.Name = legacyStorageName
 espStorage.Parent = guiContainer
 
-local playerEspCache = {}
-local puzzleEspCache = {}
+local playerEspCache = {} -- [Player] = { highlight, billboard, label }
+local puzzleEspCache = {} -- [Instance] = { highlight, billboard, label }
 
 local ESP_COLORS = {
 	Bear = Color3.fromRGB(255, 50, 50),
@@ -176,6 +171,7 @@ local ROLE_COLORS = {
 }
 
 -- ===== Name matching (whole words, not substrings) =====
+-- "WirePuzzle2" -> {wire, puzzle}. Substring matching is what made "Refuse", "Diffuse" or "Activity" look like puzzles.
 local tokenCache = {}
 local tokenCacheSize = 0
 
@@ -203,6 +199,7 @@ local function tokenize(text)
 end
 
 local PUZZLE_RULES = {
+	{ label = "Color Code", color = ESP_COLORS.TV, words = {}, names = { "colorcode" } }, -- workspace.Map.ColorCode in the working script
 	{ label = "TV Puzzle", color = ESP_COLORS.TV, words = { "tv", "television" } },
 	{ label = "Altar", color = ESP_COLORS.Altar, words = { "altar" } },
 	{ label = "Cheese", color = ESP_COLORS.Cheese, words = { "cheese" } },
@@ -210,6 +207,7 @@ local PUZZLE_RULES = {
 }
 for _, rule in ipairs(PUZZLE_RULES) do
 	rule.set = toSet(rule.words)
+	rule.nameSet = toSet(rule.names or {})
 end
 
 local WIRE_WORDS = toSet({ "wire", "wires", "fuse", "fuses" })
@@ -245,11 +243,22 @@ local function classifyByName(name)
 	if cached ~= nil then
 		return cached or nil
 	end
-	local rule = matchRule(tokenize(name)) or false
+	local rule = matchRule(tokenize(name))
+	if not rule then
+		local lowered = string.lower(name)
+		for _, candidate in ipairs(PUZZLE_RULES) do
+			if candidate.nameSet[lowered] then
+				rule = candidate
+				break
+			end
+		end
+	end
+	rule = rule or false
 	nameRuleCache[name] = rule
 	return rule or nil
 end
 
+-- Prompts and click detectors are classified from their own ActionText/ObjectText plus a few ancestor names.
 local function interactableTokens(inst)
 	local combined = {}
 	local function add(text)
@@ -287,13 +296,13 @@ local function isWireInteractable(inst)
 	return hasAny(tokens, WIRE_WORDS) and not hasAny(tokens, EXCLUDE_WORDS)
 end
 
--- ===== Workspace index =====
+-- ===== Workspace index (event driven; replaces GetDescendants() every tick) =====
 local index = {
-	prompts = {},
-	clicks = {},
-	spawns = {},
+	prompts = {}, -- [ProximityPrompt] = true
+	clicks = {}, -- [ClickDetector] = true
+	spawns = {}, -- [SpawnLocation] = true
 }
-local puzzleTargets = {}
+local puzzleTargets = {} -- [Model | BasePart] = { rule = rule, prompt = ProximityPrompt | ClickDetector | nil }
 
 local function isInsideCharacter(inst)
 	local current = inst
@@ -394,6 +403,7 @@ local function roleFromString(text)
 	return nil
 end
 
+-- Returns role, color, reason. The reason string shows up in the diagnostics dump.
 local function getPlayerRole(plr)
 	local team = plr.Team
 	if team then
@@ -448,7 +458,7 @@ local function getPlayerRole(plr)
 	return "Survivor", ROLE_COLORS.Survivor, "fallback (no rule matched)"
 end
 
--- ===== BEAR: Hitbox Expander =====
+-- ===== BEAR: Hitbox Expander (Survivor side) =====
 local function restoreHitboxPart(part)
 	local saved = originalHitboxes[part]
 	if saved then
@@ -540,7 +550,7 @@ local function bringAllSurvivorsStep()
 	end
 end
 
--- ===== SURVIVOR: Auto Wire Puzzle (focused single-target flow) =====
+-- ===== SURVIVOR: Auto Wire Puzzle =====
 local function restoreHoldDurations()
 	for prompt, hold in pairs(originalHold) do
 		pcall(function()
@@ -550,97 +560,8 @@ local function restoreHoldDurations()
 	end
 end
 
-local function isWireTargetStillValid(target, kind, origin)
-	if not target or not target.Parent then
-		return false
-	end
-	local pos = getInstancePosition(target)
-	if not pos then
-		return false
-	end
-	local maxDist = target.MaxActivationDistance
-	if not maxDist or maxDist <= 0 then
-		return false
-	end
-	if (origin - pos).Magnitude > maxDist + CONFIG.WireRangeSlack then
-		return false
-	end
-	if kind == "proximity" then
-		if not target.Enabled then
-			return false
-		end
-	else
-		if not target:IsDescendantOf(workspace) then
-			return false
-		end
-	end
-	return isWireInteractable(target)
-end
-
-local function findNearestWireTarget(origin)
-	local best, bestDist, bestKind = nil, math.huge, nil
-
-	if fireProximity then
-		for prompt in pairs(index.prompts) do
-			if prompt.Parent and prompt.Enabled then
-				local pos = getInstancePosition(prompt)
-				if pos then
-					local dist = (origin - pos).Magnitude
-					if dist <= prompt.MaxActivationDistance + CONFIG.WireRangeSlack
-						and dist < bestDist
-						and isWireInteractable(prompt)
-					then
-						best, bestDist, bestKind = prompt, dist, "proximity"
-					end
-				end
-			end
-		end
-	end
-
-	if fireClick then
-		for detector in pairs(index.clicks) do
-			if detector.Parent then
-				local pos = getInstancePosition(detector)
-				if pos then
-					local dist = (origin - pos).Magnitude
-					if dist <= detector.MaxActivationDistance + CONFIG.WireRangeSlack
-						and dist < bestDist
-						and isWireInteractable(detector)
-					then
-						best, bestDist, bestKind = detector, dist, "click"
-					end
-				end
-			end
-		end
-	end
-
-	return best, bestKind
-end
-
-local function fireWireTarget(target, kind)
-	if kind == "proximity" then
-		if originalHold[target] == nil then
-			originalHold[target] = target.HoldDuration
-		end
-		pcall(function()
-			target.HoldDuration = 0
-		end)
-		local ok, err = pcall(fireProximity, target)
-		if not ok then
-			warnOnce("fireproximityprompt", "[BEAR] fireproximityprompt failed: " .. tostring(err))
-		end
-	else
-		local ok, err = pcall(fireClick, target)
-		if not ok then
-			warnOnce("fireclickdetector", "[BEAR] fireclickdetector failed: " .. tostring(err))
-		end
-	end
-end
-
 local function autoWireStep()
 	if not autoWireEnabled then
-		currentWireTarget = nil
-		currentWireTargetKind = nil
 		return
 	end
 
@@ -652,90 +573,105 @@ local function autoWireStep()
 	local origin = hrp.Position
 	local now = os.clock()
 
-	if currentWireTarget
-		and isWireTargetStillValid(currentWireTarget, currentWireTargetKind, origin)
-	then
-		fireWireTarget(currentWireTarget, currentWireTargetKind)
-		if now - currentWireTargetSince > 8 then
-			currentWireTarget = nil
-			currentWireTargetKind = nil
+	if fireProximity then
+		for prompt in pairs(index.prompts) do
+			if not prompt.Parent then
+				index.prompts[prompt] = nil
+			elseif prompt.Enabled and now - (lastFired[prompt] or 0) >= CONFIG.WirePromptCooldown then
+				local pos = getInstancePosition(prompt)
+				if pos
+					and (origin - pos).Magnitude <= prompt.MaxActivationDistance + CONFIG.WireRangeSlack
+					and isWireInteractable(prompt)
+				then
+					lastFired[prompt] = now
+					if originalHold[prompt] == nil then
+						originalHold[prompt] = prompt.HoldDuration
+					end
+					pcall(function()
+						prompt.HoldDuration = 0
+					end)
+					local ok, err = pcall(fireProximity, prompt)
+					if not ok then
+						warnOnce("fireproximityprompt", "[BEAR] fireproximityprompt failed: " .. tostring(err))
+					end
+				end
+			end
 		end
-		return
 	end
 
-	local target, kind = findNearestWireTarget(origin)
-	if target then
-		currentWireTarget = target
-		currentWireTargetKind = kind
-		currentWireTargetSince = now
-		fireWireTarget(target, kind)
+	if fireClick then
+		for detector in pairs(index.clicks) do
+			if not detector.Parent then
+				index.clicks[detector] = nil
+			elseif now - (lastFired[detector] or 0) >= CONFIG.WirePromptCooldown then
+				local pos = getInstancePosition(detector)
+				local inRange = CONFIG.WireClickIgnoreRange
+					or (pos ~= nil and (origin - pos).Magnitude <= detector.MaxActivationDistance + CONFIG.WireRangeSlack)
+				if inRange and isWireInteractable(detector) then
+					lastFired[detector] = now
+					local ok, err = pcall(fireClick, detector)
+					if not ok then
+						warnOnce("fireclickdetector", "[BEAR] fireclickdetector failed: " .. tostring(err))
+					end
+				end
+			end
+		end
 	end
 end
 
--- ===== SURVIVOR: Infinite Stamina (module-table method) =====
--- BEAR stores the sprint state inside a required module (a table with Current,
--- SprintAction and SprintStats fields). The previous scan-based approaches failed
--- because the stamina value is not a NumberValue under Player/Character/PlayerGui.
--- We discover the module via getloadedmodules() and pin its Current value to
--- SprintStats.Stamina.Max, exactly like the working Alpha Gui script does.
+-- ===== SURVIVOR: Infinite Stamina =====
+-- Same method as the working Alpha Gui script: the game keeps sprint state in a ModuleScript table
+-- with the fields Current, SprintAction and SprintStats; Current.Value is refilled to SprintStats.Stamina.Max.
 local function findSprintModule()
-	if sprintModule and sprintModule.Current and sprintModule.Current.Parent then
-		return sprintModule
-	end
-	sprintModule = nil
-
-	local now = os.clock()
-	if now - sprintModuleLastSearch < CONFIG.StaminaModuleSearchInterval then
+	if typeof(getloadedmodules) ~= "function" then
 		return nil
 	end
-	sprintModuleLastSearch = now
-
-	if not getLoadedModules then
-		warnOnce("getloadedmodules", "[BEAR] getloadedmodules() is not available in this executor; infinite stamina cannot work here")
-		return nil
-	end
-
-	local okList, modules = pcall(getLoadedModules)
-	if not okList or type(modules) ~= "table" then
-		return nil
-	end
-
-	for _, v in ipairs(modules) do
-		local ok, mod = pcall(require, v)
-		if ok and type(mod) == "table" then
-			if rawget(mod, "Current")
-				and rawget(mod, "SprintAction")
-				and rawget(mod, "SprintStats") then
-				sprintModule = mod
-				return mod
-			end
+	for _, moduleScript in ipairs(getloadedmodules()) do
+		local ok, mod = pcall(require, moduleScript)
+		if ok and type(mod) == "table"
+			and rawget(mod, "Current")
+			and rawget(mod, "SprintAction")
+			and rawget(mod, "SprintStats")
+		then
+			return mod
 		end
 	end
 	return nil
 end
 
-local function pinStaminaViaModule()
-	local mod = findSprintModule()
-	if not mod then
-		return
-	end
-	local stats = rawget(mod, "SprintStats")
-	if not stats or not stats.Stamina then
-		return
-	end
-	local maxValue = stats.Stamina.Max
-	if typeof(maxValue) == "Instance" then
-		maxValue = maxValue.Value
-	end
-	if type(maxValue) ~= "number" then
-		return
+local function resetSprintSearch()
+	sprintModule = nil
+	nextSprintSearch = 0
+	sprintNotified = false
+end
+
+local function applySprintBoost()
+	if not sprintModule then
+		local now = os.clock()
+		if now < nextSprintSearch then
+			return
+		end
+		nextSprintSearch = now + 3
+		sprintModule = findSprintModule()
+		if not sprintModule then
+			warnOnce("sprint module", "[BEAR] Sprint module not found (needs getloadedmodules and a module with Current/SprintAction/SprintStats).")
+			if not sprintNotified then
+				sprintNotified = true
+				Rayfield:Notify({
+					Title = "Infinite stamina",
+					Content = "Sprint module not found. Try again once you are in a round, or check the console.",
+					Duration = 6,
+				})
+			end
+			return
+		end
 	end
 
-	local current = rawget(mod, "Current")
-	if current and current.Parent then
-		pcall(function()
-			current.Value = maxValue
-		end)
+	local ok = pcall(function()
+		sprintModule.Current.Value = sprintModule.SprintStats.Stamina.Max
+	end)
+	if not ok then
+		sprintModule = nil -- stale after a respawn or module reload; search again on the next pass
 	end
 end
 
@@ -846,7 +782,7 @@ local function getTargetPosition(target)
 	return nil
 end
 
-local sizeCache = setmetatable({}, { __mode = "k" })
+local sizeCache = setmetatable({}, { __mode = "k" }) -- [target] = { value, time }
 local function getMaxExtent(target)
 	local now = os.clock()
 	local cached = sizeCache[target]
@@ -924,6 +860,7 @@ local function updatePuzzleEsp()
 		return a.dist < b.dist
 	end)
 
+	-- Pass 1: which candidates are drawable at all (not a character part, not huge, has a part to attach a label to).
 	local valid = {}
 	for _, candidate in ipairs(candidates) do
 		local target = candidate.target
@@ -935,6 +872,7 @@ local function updatePuzzleEsp()
 		end
 	end
 
+	-- Pass 2: nearest first, skip anything whose ancestor is already drawable (one marker per puzzle, not per child part).
 	local wanted = {}
 	local accepted = 0
 	for _, candidate in ipairs(candidates) do
@@ -999,6 +937,14 @@ local function collectDiagnostics()
 		end
 	end
 
+	local function appendValueObjects(root, label)
+		for _, descendant in ipairs(root:GetDescendants()) do
+			if descendant:IsA("ValueBase") then
+				out("  [" .. label .. "] " .. descendant:GetFullName() .. " (" .. descendant.ClassName .. ") = " .. tostring(descendant.Value))
+			end
+		end
+	end
+
 	section("Players and roles")
 	for _, plr in ipairs(Players:GetPlayers()) do
 		local role, _, reason = getPlayerRole(plr)
@@ -1013,27 +959,29 @@ local function collectDiagnostics()
 			hum and tostring(hum.MaxHealth) or "n/a"
 		))
 		appendAttributes(plr, "player")
+		if char then
+			appendAttributes(char, "character")
+			local names = {}
+			for _, child in ipairs(char:GetChildren()) do
+				names[#names + 1] = child.Name
+			end
+			out("  character children: " .. table.concat(names, ", "))
+		end
 	end
 
-	section("Infinite stamina status")
-	out("  getloadedmodules available: " .. tostring(getLoadedModules ~= nil))
-	out("  sprint module found: " .. tostring(sprintModule ~= nil))
-	if sprintModule then
-		local current = rawget(sprintModule, "Current")
-		local stats = rawget(sprintModule, "SprintStats")
-		out("  Current: " .. tostring(current))
-		if current then
-			out("    .Value = " .. tostring(current.Value))
-			out("    .Parent = " .. tostring(current.Parent and current:GetFullName()))
-		end
-		if stats and stats.Stamina then
-			local maxVal = stats.Stamina.Max
-			out("  SprintStats.Stamina.Max = " .. tostring(typeof(maxVal) == "Instance" and maxVal.Value or maxVal))
-		else
-			out("  SprintStats.Stamina missing")
-		end
+	section("Sprint module")
+	out("  getloadedmodules available: " .. tostring(typeof(getloadedmodules) == "function"))
+	local foundModule = findSprintModule()
+	if foundModule then
+		local okMax, maxValue = pcall(function()
+			return foundModule.SprintStats.Stamina.Max
+		end)
+		local okCur, currentValue = pcall(function()
+			return foundModule.Current.Value
+		end)
+		out("  module found; Stamina.Max=" .. tostring(okMax and maxValue) .. " Current.Value=" .. tostring(okCur and currentValue))
 	else
-		out("  (search has not run yet or no module matched the Current/SprintAction/SprintStats fingerprint)")
+		out("  module NOT found")
 	end
 
 	section("ProximityPrompts")
@@ -1074,7 +1022,7 @@ local function collectDiagnostics()
 		))
 	end
 
-	section("Puzzle ESP registry")
+	section("Puzzle ESP registry (what the ESP can mark)")
 	local registryCounter = { n = 0 }
 	for target, info in pairs(puzzleTargets) do
 		if capped(registryCounter) then
@@ -1087,14 +1035,6 @@ local function collectDiagnostics()
 			info.rule.label,
 			info.prompt and ("prompt/detector " .. info.prompt.Name) or "object name"
 		))
-	end
-
-	section("Auto wire state")
-	out("  enabled: " .. tostring(autoWireEnabled))
-	out("  current target: " .. (currentWireTarget and currentWireTarget:GetFullName() or "none"))
-	out("  current target kind: " .. tostring(currentWireTargetKind))
-	if currentWireTarget then
-		out("  firing for: " .. string.format("%.2fs", os.clock() - currentWireTargetSince))
 	end
 
 	return lines
@@ -1215,8 +1155,6 @@ SurvivorTab:CreateToggle({
 	Flag = "AutoWirePuzzleToggle",
 	Callback = function(Value)
 		autoWireEnabled = Value
-		currentWireTarget = nil
-		currentWireTargetKind = nil
 		if Value and not fireProximity and not fireClick then
 			Rayfield:Notify({
 				Title = "Auto wire",
@@ -1237,16 +1175,7 @@ SurvivorTab:CreateToggle({
 	Callback = function(Value)
 		infStaminaEnabled = Value
 		if Value then
-			-- Kick the module search immediately so first attempt happens now.
-			sprintModuleLastSearch = 0
-			safe("stamina module", pinStaminaViaModule)
-			if not getLoadedModules then
-				Rayfield:Notify({
-					Title = "Infinite stamina",
-					Content = "This executor does not expose getloadedmodules(); BEAR's sprint module cannot be located.",
-					Duration = 6,
-				})
-			end
+			resetSprintSearch()
 		end
 	end,
 })
@@ -1372,43 +1301,24 @@ DebugTab:CreateButton({
 	end,
 })
 
-DebugTab:CreateButton({
-	Name = "Find sprint module",
-	Callback = function()
-		sprintModuleLastSearch = 0
-		local ok, mod = pcall(findSprintModule)
-		if ok and mod then
-			Rayfield:Notify({
-				Title = "Sprint module",
-				Content = "Found: Current + SprintStats available. Toggle Infinite stamina.",
-				Duration = 4,
-			})
-		else
-			Rayfield:Notify({
-				Title = "Sprint module",
-				Content = "Not found. Make sure BEAR is running and getloadedmodules() is available.",
-				Duration = 5,
-			})
-		end
-	end,
-})
-
 -- ===== Background work =====
 track(workspace.DescendantAdded:Connect(indexInstance))
 track(workspace.DescendantRemoving:Connect(unindexInstance))
 task.spawn(rebuildIndex)
 
--- ===== [FIX] Infinite stamina loop =====
--- The module-based approach: pin the module's Current value to SprintStats.Stamina.Max.
--- We do it on Heartbeat while enabled — fast enough to never let stamina drop below the
--- point where BEAR refuses to sprint. If the module isn't found yet, the findSprintModule
--- function retries at most once every StaminaModuleSearchInterval seconds.
-track(RunService.Heartbeat:Connect(function()
-	if not running or not infStaminaEnabled then
-		return
-	end
-	safe("stamina module", pinStaminaViaModule)
+track(player.CharacterAdded:Connect(function()
+	sprintModule = nil
+	nextSprintSearch = 0
 end))
+
+task.spawn(function()
+	while running do
+		if infStaminaEnabled then
+			safe("stamina", applySprintBoost)
+		end
+		task.wait(CONFIG.StaminaInterval)
+	end
+end)
 
 task.spawn(function()
 	while running do
