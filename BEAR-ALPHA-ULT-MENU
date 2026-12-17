@@ -1,18 +1,20 @@
--- Bear Alpha Ultimate GUI (revised)
+-- BEAR ultimate GUI (by @totaalnajar)
 -- Nothing in the name lists below (teams, roles, puzzle words) was verified against the live game.
--- Debug tab -> "Dump diagnostics" shows what the game really uses; then edit CONFIG, ROLE_WORDS, PUZZLE_RULES, WIRE_WORDS.
+-- If roles or puzzle markers are wrong, edit CONFIG, ROLE_WORDS and PUZZLE_RULES.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local CoreGui = game:GetService("CoreGui")
+local Lighting = game:GetService("Lighting")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
 local guiName = "BearAlphaUltimateGui"
 local legacyStorageName = "BearUltimateEspStorage"
-local DISCORD_LINK = "discordapp.com/users/1199805026722398421"
+local quidzHudName = "BearAlphaUltimateGuiQuidzHud"
 local TELEPORT_SCRIPT_URL = "https://raw.githubusercontent.com/GREEN-PUPPET/Bear-alpha-voter/main/Bear-alpha-voter-V2"
+local ARCTIC_URL = "https://pastebin.com/raw/MvZLF8Wz"
 local SHUTDOWN_KEY = "__BearAlphaUltimateShutdown"
 
 local env = (typeof(getgenv) == "function" and getgenv()) or _G
@@ -22,12 +24,6 @@ local CONFIG = {
 	EspRefreshInterval = 0.5,
 	HitboxRefreshInterval = 0.25,
 	BringInterval = 0.15,
-	WireInterval = 0.25,
-
-	-- Auto wire: extra studs allowed beyond a prompt's own MaxActivationDistance, and minimum seconds between fires per prompt.
-	WireRangeSlack = 4,
-	WirePromptCooldown = 0.75,
-	WireClickIgnoreRange = true, -- the working Alpha Gui script clicks wire detectors with no range check
 
 	StaminaInterval = 0.5,
 
@@ -43,8 +39,6 @@ local CONFIG = {
 	BearMaxHealthThreshold = 150,
 	RoleAttributeNames = { "Role", "Team" },
 	BearChildWords = { "bear", "slash", "kill" },
-
-	DumpMaxLinesPerSection = 300,
 }
 
 local function toSet(list)
@@ -85,6 +79,7 @@ if typeof(env[SHUTDOWN_KEY]) == "function" then
 end
 for _, parent in ipairs({ CoreGui, playerGui, guiContainer }) do
 	destroyNamed(parent, guiName)
+	destroyNamed(parent, quidzHudName)
 	destroyNamed(parent, legacyStorageName) -- also stops the loops of the previous version of this script
 end
 
@@ -99,7 +94,6 @@ end
 local rayfieldGui
 
 -- ===== Executor capabilities =====
-local fireProximity = typeof(fireproximityprompt) == "function" and fireproximityprompt or nil
 local fireClick = typeof(fireclickdetector) == "function" and fireclickdetector or nil
 
 -- ===== State =====
@@ -115,8 +109,6 @@ local playerEspEnabled = false
 local puzzleEspEnabled = false
 
 local originalHitboxes = {} -- [BasePart] = { Size, Transparency, CanCollide, Massless }
-local originalHold = setmetatable({}, { __mode = "k" }) -- [ProximityPrompt] = original HoldDuration
-local lastFired = setmetatable({}, { __mode = "k" }) -- [ProximityPrompt | ClickDetector] = os.clock()
 local sprintModule = nil -- the game's sprint module table, found through getloadedmodules
 local nextSprintSearch = 0
 local sprintNotified = false
@@ -210,7 +202,6 @@ for _, rule in ipairs(PUZZLE_RULES) do
 	rule.nameSet = toSet(rule.names or {})
 end
 
-local WIRE_WORDS = toSet({ "wire", "wires", "fuse", "fuses" })
 local EXCLUDE_WORDS = toSet({ "door", "vote" })
 
 local ROLE_WORDS = {
@@ -291,11 +282,6 @@ local function classifyInteractable(inst)
 	return matchRule(tokens)
 end
 
-local function isWireInteractable(inst)
-	local tokens = interactableTokens(inst)
-	return hasAny(tokens, WIRE_WORDS) and not hasAny(tokens, EXCLUDE_WORDS)
-end
-
 -- ===== Workspace index (event driven; replaces GetDescendants() every tick) =====
 local index = {
 	prompts = {}, -- [ProximityPrompt] = true
@@ -322,21 +308,6 @@ local function getInteractableTarget(inst)
 	end
 	if parent and (parent:IsA("BasePart") or parent:IsA("Model")) then
 		return parent
-	end
-	return nil
-end
-
-local function getInstancePosition(inst)
-	local parent = inst.Parent
-	if not parent then
-		return nil
-	end
-	if parent:IsA("Attachment") then
-		return parent.WorldPosition
-	elseif parent:IsA("BasePart") then
-		return parent.Position
-	elseif parent:IsA("Model") then
-		return parent:GetPivot().Position
 	end
 	return nil
 end
@@ -550,73 +521,53 @@ local function bringAllSurvivorsStep()
 	end
 end
 
--- ===== SURVIVOR: Auto Wire Puzzle =====
-local function restoreHoldDurations()
-	for prompt, hold in pairs(originalHold) do
-		pcall(function()
-			prompt.HoldDuration = hold
-		end)
-		originalHold[prompt] = nil
-	end
-end
+-- ===== SURVIVOR: Auto Wire Puzzle (method taken from Alpha Gui V13) =====
+-- Path used by Alpha Gui: workspace.Map -> children named "Wire" -> "Wires" folder -> BaseParts with a ClickDetector.
+-- Each wire is clicked until its Color changes (max 20 clicks, 0.15s apart).
+local wireRun = 0
 
-local function autoWireStep()
-	if not autoWireEnabled then
-		return
+local function runAutoWire()
+	wireRun = wireRun + 1
+	local myRun = wireRun
+	local function alive()
+		return running and autoWireEnabled and wireRun == myRun
 	end
 
-	local hrp = getRootPart(player.Character)
-	if not hrp then
-		return
-	end
-
-	local origin = hrp.Position
-	local now = os.clock()
-
-	if fireProximity then
-		for prompt in pairs(index.prompts) do
-			if not prompt.Parent then
-				index.prompts[prompt] = nil
-			elseif prompt.Enabled and now - (lastFired[prompt] or 0) >= CONFIG.WirePromptCooldown then
-				local pos = getInstancePosition(prompt)
-				if pos
-					and (origin - pos).Magnitude <= prompt.MaxActivationDistance + CONFIG.WireRangeSlack
-					and isWireInteractable(prompt)
-				then
-					lastFired[prompt] = now
-					if originalHold[prompt] == nil then
-						originalHold[prompt] = prompt.HoldDuration
+	task.spawn(function()
+		while alive() do
+			local map = workspace:FindFirstChild("Map")
+			if map then
+				for _, wireModel in ipairs(map:GetChildren()) do
+					if not alive() then
+						break
 					end
-					pcall(function()
-						prompt.HoldDuration = 0
-					end)
-					local ok, err = pcall(fireProximity, prompt)
-					if not ok then
-						warnOnce("fireproximityprompt", "[BEAR] fireproximityprompt failed: " .. tostring(err))
+					local wiresFolder = wireModel.Name == "Wire" and wireModel:FindFirstChild("Wires")
+					if wiresFolder then
+						for _, wirePart in ipairs(wiresFolder:GetChildren()) do
+							if not alive() then
+								break
+							end
+							local detector = wirePart:IsA("BasePart") and wirePart:FindFirstChildOfClass("ClickDetector")
+							if detector then
+								local startColor = wirePart.Color
+								local tries = 0
+								while alive() and wirePart.Parent and wirePart.Color == startColor and tries < 20 do
+									local ok, err = pcall(fireClick, detector)
+									if not ok then
+										warnOnce("fireclickdetector", "[BEAR] fireclickdetector failed: " .. tostring(err))
+										break
+									end
+									tries = tries + 1
+									task.wait(0.15)
+								end
+							end
+						end
 					end
 				end
 			end
+			task.wait(0.5)
 		end
-	end
-
-	if fireClick then
-		for detector in pairs(index.clicks) do
-			if not detector.Parent then
-				index.clicks[detector] = nil
-			elseif now - (lastFired[detector] or 0) >= CONFIG.WirePromptCooldown then
-				local pos = getInstancePosition(detector)
-				local inRange = CONFIG.WireClickIgnoreRange
-					or (pos ~= nil and (origin - pos).Magnitude <= detector.MaxActivationDistance + CONFIG.WireRangeSlack)
-				if inRange and isWireInteractable(detector) then
-					lastFired[detector] = now
-					local ok, err = pcall(fireClick, detector)
-					if not ok then
-						warnOnce("fireclickdetector", "[BEAR] fireclickdetector failed: " .. tostring(err))
-					end
-				end
-			end
-		end
-	end
+	end)
 end
 
 -- ===== SURVIVOR: Infinite Stamina =====
@@ -916,128 +867,304 @@ local function updatePuzzleEsp()
 	end
 end
 
--- ===== Diagnostics =====
-local function collectDiagnostics()
-	local lines = {}
-	local function out(text)
-		lines[#lines + 1] = text
-	end
-	local function section(title)
-		out("")
-		out("== " .. title .. " ==")
-	end
-	local function capped(counter)
-		counter.n = counter.n + 1
-		return counter.n > CONFIG.DumpMaxLinesPerSection
-	end
+-- ===== MAIN: Fullbright =====
+local fullbrightEnabled = false
+local savedLighting = {}
+local fullbrightConnections = {}
+local FULLBRIGHT = { ClockTime = 14, Brightness = 5, FogEnd = 100000 } -- values from Alpha Gui V13
 
-	local function appendAttributes(inst, label)
-		for name, value in pairs(inst:GetAttributes()) do
-			out("  [" .. label .. "] attribute " .. tostring(name) .. " = " .. tostring(value))
+local function applyFullbright()
+	for prop, value in pairs(FULLBRIGHT) do
+		if Lighting[prop] ~= value then
+			Lighting[prop] = value
 		end
 	end
+end
 
-	local function appendValueObjects(root, label)
-		for _, descendant in ipairs(root:GetDescendants()) do
-			if descendant:IsA("ValueBase") then
-				out("  [" .. label .. "] " .. descendant:GetFullName() .. " (" .. descendant.ClassName .. ") = " .. tostring(descendant.Value))
-			end
-		end
+local function setFullbright(enabled)
+	if enabled == fullbrightEnabled then
+		return
 	end
-
-	section("Players and roles")
-	for _, plr in ipairs(Players:GetPlayers()) do
-		local role, _, reason = getPlayerRole(plr)
-		local char = plr.Character
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		out(string.format(
-			"%s | role=%s (%s) | team=%s | maxHealth=%s",
-			plr.Name,
-			role,
-			reason,
-			plr.Team and plr.Team.Name or "none",
-			hum and tostring(hum.MaxHealth) or "n/a"
-		))
-		appendAttributes(plr, "player")
-		if char then
-			appendAttributes(char, "character")
-			local names = {}
-			for _, child in ipairs(char:GetChildren()) do
-				names[#names + 1] = child.Name
-			end
-			out("  character children: " .. table.concat(names, ", "))
+	fullbrightEnabled = enabled
+	if enabled then
+		for prop in pairs(FULLBRIGHT) do
+			savedLighting[prop] = Lighting[prop]
 		end
-	end
-
-	section("Sprint module")
-	out("  getloadedmodules available: " .. tostring(typeof(getloadedmodules) == "function"))
-	local foundModule = findSprintModule()
-	if foundModule then
-		local okMax, maxValue = pcall(function()
-			return foundModule.SprintStats.Stamina.Max
-		end)
-		local okCur, currentValue = pcall(function()
-			return foundModule.Current.Value
-		end)
-		out("  module found; Stamina.Max=" .. tostring(okMax and maxValue) .. " Current.Value=" .. tostring(okCur and currentValue))
+		applyFullbright()
+		for prop in pairs(FULLBRIGHT) do
+			fullbrightConnections[#fullbrightConnections + 1] = Lighting:GetPropertyChangedSignal(prop):Connect(function()
+				if fullbrightEnabled then
+					applyFullbright()
+				end
+			end)
+		end
 	else
-		out("  module NOT found")
-	end
-
-	section("ProximityPrompts")
-	local promptCounter = { n = 0 }
-	for prompt in pairs(index.prompts) do
-		if capped(promptCounter) then
-			out("  ... capped at " .. CONFIG.DumpMaxLinesPerSection .. " lines")
-			break
+		for _, connection in ipairs(fullbrightConnections) do
+			connection:Disconnect()
 		end
-		local rule = classifyInteractable(prompt)
-		out(string.format(
-			"  %s | action=%q object=%q | enabled=%s hold=%s dist=%s | wire=%s puzzle=%s",
-			prompt:GetFullName(),
-			prompt.ActionText,
-			prompt.ObjectText,
-			tostring(prompt.Enabled),
-			tostring(prompt.HoldDuration),
-			tostring(prompt.MaxActivationDistance),
-			tostring(isWireInteractable(prompt)),
-			rule and rule.label or "no"
-		))
-	end
-
-	section("ClickDetectors")
-	local clickCounter = { n = 0 }
-	for detector in pairs(index.clicks) do
-		if capped(clickCounter) then
-			out("  ... capped at " .. CONFIG.DumpMaxLinesPerSection .. " lines")
-			break
+		table.clear(fullbrightConnections)
+		for prop, value in pairs(savedLighting) do
+			Lighting[prop] = value
 		end
-		local rule = classifyInteractable(detector)
-		out(string.format(
-			"  %s | dist=%s | wire=%s puzzle=%s",
-			detector:GetFullName(),
-			tostring(detector.MaxActivationDistance),
-			tostring(isWireInteractable(detector)),
-			rule and rule.label or "no"
-		))
+		table.clear(savedLighting)
 	end
+end
 
-	section("Puzzle ESP registry (what the ESP can mark)")
-	local registryCounter = { n = 0 }
-	for target, info in pairs(puzzleTargets) do
-		if capped(registryCounter) then
-			out("  ... capped at " .. CONFIG.DumpMaxLinesPerSection .. " lines")
-			break
+-- ===== MAIN: Quidz earned HUD (movable) =====
+-- Money label path comes from Alpha Gui V13: PlayerGui.GameUI.LeftHandButtons.MoneyDisplay.Label (not re-checked).
+-- Shows only the quidz earned since the toggle was switched on. Drag it with mouse or touch.
+local UserInputService = game:GetService("UserInputService")
+local quidzHud = nil
+local quidzRun = 0
+local quidzConnections = {}
+
+local function stopQuidzHud()
+	quidzRun = quidzRun + 1
+	for _, connection in ipairs(quidzConnections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	table.clear(quidzConnections)
+	if quidzHud then
+		pcall(function()
+			quidzHud:Destroy()
+		end)
+		quidzHud = nil
+	end
+end
+
+local function parseMoney(text)
+	local cleaned = string.gsub(tostring(text), "[^%d%.]", "")
+	return tonumber(cleaned) or 0
+end
+
+local function makeDraggable(frame)
+	local dragging = false
+	local dragInput = nil
+	local dragStart = nil
+	local startPos = nil
+
+	quidzConnections[#quidzConnections + 1] = frame.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
 		end
-		out(string.format(
-			"  %s | %s | via %s",
-			target:GetFullName(),
-			info.rule.label,
-			info.prompt and ("prompt/detector " .. info.prompt.Name) or "object name"
-		))
+	end)
+
+	quidzConnections[#quidzConnections + 1] = frame.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+
+	quidzConnections[#quidzConnections + 1] = UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == dragInput and dragStart and startPos then
+			local delta = input.Position - dragStart
+			frame.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+end
+
+local function startQuidzHud()
+	stopQuidzHud()
+	local myRun = quidzRun
+
+	task.spawn(function()
+		local moneyLabel = playerGui
+		for _, name in ipairs({ "GameUI", "LeftHandButtons", "MoneyDisplay", "Label" }) do
+			moneyLabel = moneyLabel:WaitForChild(name, 10)
+			if not moneyLabel then
+				break
+			end
+		end
+		if quidzRun ~= myRun or not running then
+			return
+		end
+		if not moneyLabel or not moneyLabel:IsA("TextLabel") then
+			Rayfield:Notify({
+				Title = "Quidz tracker",
+				Content = "Money label not found at PlayerGui.GameUI.LeftHandButtons.MoneyDisplay.Label.",
+				Duration = 6,
+			})
+			return
+		end
+
+		local gui = Instance.new("ScreenGui")
+		gui.Name = quidzHudName
+		gui.ResetOnSpawn = false
+		gui.Parent = guiContainer
+		quidzHud = gui
+
+		local frame = Instance.new("Frame")
+		frame.Size = UDim2.fromOffset(190, 40)
+		frame.Position = UDim2.new(0, 10, 0.4, 0)
+		frame.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+		frame.BackgroundTransparency = 0.2
+		frame.BorderSizePixel = 0
+		frame.Active = true
+		frame.Parent = gui
+		Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+		local earnedLabel = Instance.new("TextLabel")
+		earnedLabel.Size = UDim2.new(1, -20, 1, 0)
+		earnedLabel.Position = UDim2.fromOffset(10, 0)
+		earnedLabel.BackgroundTransparency = 1
+		earnedLabel.TextColor3 = Color3.fromRGB(85, 255, 127)
+		earnedLabel.Font = Enum.Font.GothamBold
+		earnedLabel.TextSize = 18
+		earnedLabel.TextXAlignment = Enum.TextXAlignment.Left
+		earnedLabel.Text = "Earned: 0"
+		earnedLabel.Parent = frame
+
+		makeDraggable(frame)
+
+		local startMoney = parseMoney(moneyLabel.Text)
+
+		while running and quidzRun == myRun and gui.Parent do
+			local current = parseMoney(moneyLabel.Text)
+			local earned = current - startMoney
+			if earned < 0 then -- money was spent; rebase instead of showing a negative total
+				startMoney = current
+				earned = 0
+			end
+			earnedLabel.Text = "Earned: " .. math.floor(earned)
+			task.wait(0.25)
+		end
+	end)
+end
+
+-- ===== MAIN: Artic Valley helper (credits: (.mond24.) (skibidicrisis.)) =====
+-- Executes the remote script every time the button is pressed.
+local arcticBusy = false
+
+local function loadArcticHelper()
+	if arcticBusy then
+		return
+	end
+	arcticBusy = true
+
+	task.spawn(function()
+		local okFetch, source = pcall(function()
+			return game:HttpGet(ARCTIC_URL)
+		end)
+		if not okFetch or type(source) ~= "string" or source == "" then
+			warn("[BEAR] Artic Valley fetch failed:", source)
+			Rayfield:Notify({ Title = "Artic Valley helper", Content = "Failed to fetch the script.", Duration = 4 })
+			arcticBusy = false
+			return
+		end
+
+		local fn, compileErr = loadstring(source)
+		if not fn then
+			warn("[BEAR] Artic Valley compile failed:", compileErr)
+			Rayfield:Notify({ Title = "Artic Valley helper", Content = "Failed to compile the script.", Duration = 4 })
+			arcticBusy = false
+			return
+		end
+
+		local okRun, runErr = pcall(fn)
+		arcticBusy = false
+		if not okRun then
+			warn("[BEAR] Artic Valley runtime error:", runErr)
+			Rayfield:Notify({ Title = "Artic Valley helper", Content = "Runtime error, see console.", Duration = 4 })
+			return
+		end
+
+		Rayfield:Notify({
+			Title = "Artic Valley helper",
+			Content = "Executed. Credits: (.mond24.) (skibidicrisis.)",
+			Duration = 5,
+		})
+	end)
+end
+
+-- ===== MAIN: Map vote teleport script =====
+local mapVoteBusy = false
+
+local function loadMapVoteScript()
+	if mapVoteBusy then
+		return
+	end
+	mapVoteBusy = true
+
+	task.spawn(function()
+		local okFetch, source = pcall(function()
+			return game:HttpGet(TELEPORT_SCRIPT_URL)
+		end)
+		if not okFetch or type(source) ~= "string" or source == "" then
+			warn("[BEAR] Failed to fetch Map vote script:", source)
+			Rayfield:Notify({ Title = "Map vote", Content = "Failed to fetch script from GitHub.", Duration = 4 })
+			mapVoteBusy = false
+			return
+		end
+
+		local fn, compileErr = loadstring(source)
+		if not fn then
+			warn("[BEAR] Failed to compile Map vote script:", compileErr)
+			Rayfield:Notify({ Title = "Map vote", Content = "Failed to load script code.", Duration = 4 })
+			mapVoteBusy = false
+			return
+		end
+
+		local okRun, runErr = pcall(fn)
+		mapVoteBusy = false
+		if not okRun then
+			warn("[BEAR] Map vote script runtime error:", runErr)
+			Rayfield:Notify({ Title = "Map vote", Content = "Runtime error executing the script, see console.", Duration = 4 })
+			return
+		end
+
+		Rayfield:Notify({ Title = "Map vote", Content = "Executed Bear-alpha-voter-V2.", Duration = 3 })
+	end)
+end
+
+-- ===== SURVIVOR: Color code =====
+-- Path from Alpha Gui V13: workspace.Map.ColorCode.CodePositions.Clue.Note.Frame, children "1".."4" hold the clue Text.
+local function readColorCode()
+	local node = workspace
+	for _, name in ipairs({ "Map", "ColorCode", "CodePositions", "Clue", "Note", "Frame" }) do
+		node = node:FindFirstChild(name)
+		if not node then
+			return nil, "Missing '" .. name .. "' on the path workspace.Map.ColorCode.CodePositions.Clue.Note.Frame"
+		end
 	end
 
-	return lines
+	local parts = {}
+	for i = 1, 4 do
+		local clue = node:FindFirstChild(tostring(i))
+		local okText, text = pcall(function()
+			return clue and clue.Text
+		end)
+		if not okText or type(text) ~= "string" or text == "" then
+			return nil, "Clue " .. i .. " not found or has no text yet"
+		end
+		parts[i] = text
+	end
+	return parts
+end
+
+local function showColorCode()
+	local parts, reason = readColorCode()
+	if not parts then
+		warn("[BEAR] Color code: " .. tostring(reason))
+		Rayfield:Notify({ Title = "Color code", Content = tostring(reason), Duration = 6 })
+		return
+	end
+	local text = table.concat(parts, " - ")
+	print("[BEAR] Color code: " .. text)
+	Rayfield:Notify({ Title = "Color code", Content = text, Duration = 12 })
 end
 
 -- ===== Shutdown =====
@@ -1046,6 +1173,8 @@ local function shutdown()
 		return
 	end
 	running = false
+	autoWireEnabled = false
+	wireRun = wireRun + 1
 	for _, connection in ipairs(connections) do
 		pcall(function()
 			connection:Disconnect()
@@ -1053,7 +1182,8 @@ local function shutdown()
 	end
 	table.clear(connections)
 	pcall(clearAllHitboxes)
-	pcall(restoreHoldDurations)
+	pcall(stopQuidzHud)
+	pcall(setFullbright, false)
 	pcall(clearPlayerEsp)
 	pcall(clearPuzzleEsp)
 	pcall(function()
@@ -1077,9 +1207,9 @@ env[SHUTDOWN_KEY] = shutdown
 
 -- ===== UI =====
 local Window = Rayfield:CreateWindow({
-	Name = "Bear alpha ultimate GUI",
-	LoadingTitle = "Bear alpha ultimate GUI",
-	LoadingSubtitle = "BEAR • SURVIVOR • ESP • Map vote",
+	Name = "BEAR ultimate GUI",
+	LoadingTitle = "BEAR ultimate GUI",
+	LoadingSubtitle = "by @totaalnajar",
 	ConfigurationSaving = {
 		Enabled = false,
 		FolderName = "BearAlphaUltimate",
@@ -1107,11 +1237,57 @@ else
 	warn("[BEAR] Rayfield ScreenGui not found; closing the UI will not stop the background loops. Re-execute the script to replace it.")
 end
 
+local MainTab = Window:CreateTab("Main", 4483362458)
 local BearTab = Window:CreateTab("BEAR", 4483362458)
 local SurvivorTab = Window:CreateTab("SURVIVOR", 4483362458)
 local EspTab = Window:CreateTab("ESP", 4483362458)
-local MapVoteTab = Window:CreateTab("Map vote", 4483362458)
-local DebugTab = Window:CreateTab("Debug", 4483362458)
+
+-- Main Tab
+MainTab:CreateToggle({
+	Name = "Fullbright",
+	CurrentValue = false,
+	Flag = "FullbrightToggle",
+	Callback = function(Value)
+		setFullbright(Value)
+	end,
+})
+
+MainTab:CreateToggle({
+	Name = "Quidz tracker HUD",
+	CurrentValue = false,
+	Flag = "QuidzTrackerToggle",
+	Callback = function(Value)
+		if Value then
+			startQuidzHud()
+		else
+			stopQuidzHud()
+		end
+	end,
+})
+
+MainTab:CreateButton({
+	Name = "Artic Valley helper (execute)",
+	Callback = function()
+		loadArcticHelper()
+	end,
+})
+
+MainTab:CreateButton({
+	Name = "Map vote teleport script",
+	Callback = function()
+		loadMapVoteScript()
+	end,
+})
+
+MainTab:CreateParagraph({
+	Title = "Artic Valley helper credits",
+	Content = "Script by (.mond24.) (skibidicrisis.)",
+})
+
+MainTab:CreateParagraph({
+	Title = "Credits",
+	Content = "BEAR ultimate GUI by @totaalnajar",
+})
 
 -- BEAR Tab
 BearTab:CreateSlider({
@@ -1155,16 +1331,27 @@ SurvivorTab:CreateToggle({
 	Flag = "AutoWirePuzzleToggle",
 	Callback = function(Value)
 		autoWireEnabled = Value
-		if Value and not fireProximity and not fireClick then
-			Rayfield:Notify({
-				Title = "Auto wire",
-				Content = "This executor has neither fireproximityprompt nor fireclickdetector, so nothing can be fired.",
-				Duration = 6,
-			})
+		if Value then
+			if not fireClick then
+				autoWireEnabled = false
+				Rayfield:Notify({
+					Title = "Auto wire",
+					Content = "This executor has no fireclickdetector, so wires cannot be clicked.",
+					Duration = 6,
+				})
+				return
+			end
+			runAutoWire()
+		else
+			wireRun = wireRun + 1
 		end
-		if not Value then
-			restoreHoldDurations()
-		end
+	end,
+})
+
+SurvivorTab:CreateButton({
+	Name = "Color code",
+	Callback = function()
+		safe("color code", showColorCode)
 	end,
 })
 
@@ -1198,106 +1385,6 @@ EspTab:CreateToggle({
 	Callback = function(Value)
 		puzzleEspEnabled = Value
 		safe("puzzle esp", updatePuzzleEsp)
-	end,
-})
-
--- Map vote Tab
-MapVoteTab:CreateButton({
-	Name = "Teleport script",
-	Callback = function()
-		local okFetch, source = pcall(function()
-			return game:HttpGet(TELEPORT_SCRIPT_URL)
-		end)
-
-		if not okFetch or type(source) ~= "string" or source == "" then
-			warn("[BEAR] Failed to fetch Teleport script:", source)
-			Rayfield:Notify({
-				Title = "Teleport script",
-				Content = "Failed to fetch script from GitHub.",
-				Duration = 4,
-			})
-			return
-		end
-
-		local fn, compileErr = loadstring(source)
-		if not fn then
-			warn("[BEAR] Failed to compile Teleport script:", compileErr)
-			Rayfield:Notify({
-				Title = "Teleport script",
-				Content = "Failed to load script code.",
-				Duration = 4,
-			})
-			return
-		end
-
-		local okRun, runErr = pcall(fn)
-		if not okRun then
-			warn("[BEAR] Teleport script runtime error:", runErr)
-			Rayfield:Notify({
-				Title = "Teleport script",
-				Content = "Runtime error executing Teleport script.",
-				Duration = 4,
-			})
-			return
-		end
-
-		Rayfield:Notify({
-			Title = "Teleport script",
-			Content = "Executed Bear-alpha-voter-V2.",
-			Duration = 3,
-		})
-	end,
-})
-
-MapVoteTab:CreateButton({
-	Name = "Copy Discord Link",
-	Callback = function()
-		local clip = setclipboard or toclipboard
-		if typeof(clip) == "function" and pcall(clip, DISCORD_LINK) then
-			Rayfield:Notify({
-				Title = "Discord",
-				Content = "Copied: " .. DISCORD_LINK,
-				Duration = 3,
-			})
-		else
-			Rayfield:Notify({
-				Title = "Discord",
-				Content = "Clipboard is not available in this executor: " .. DISCORD_LINK,
-				Duration = 6,
-			})
-		end
-	end,
-})
-
--- Debug Tab
-DebugTab:CreateButton({
-	Name = "Dump diagnostics (console + clipboard)",
-	Callback = function()
-		local ok, lines = pcall(collectDiagnostics)
-		if not ok then
-			warn("[BEAR] Diagnostics failed:", lines)
-			Rayfield:Notify({ Title = "Diagnostics", Content = "Failed, see console.", Duration = 4 })
-			return
-		end
-		for _, line in ipairs(lines) do
-			print("[BEAR]", line)
-		end
-		local text = table.concat(lines, "\n")
-		local clip = setclipboard or toclipboard
-		local copied = typeof(clip) == "function" and pcall(clip, string.sub(text, 1, 200000))
-		Rayfield:Notify({
-			Title = "Diagnostics",
-			Content = copied and "Printed to the console and copied to the clipboard." or "Printed to the console (no clipboard available).",
-			Duration = 5,
-		})
-	end,
-})
-
-DebugTab:CreateButton({
-	Name = "Rescan workspace",
-	Callback = function()
-		task.spawn(rebuildIndex)
-		Rayfield:Notify({ Title = "Rescan", Content = "Rebuilding the object index.", Duration = 3 })
 	end,
 })
 
@@ -1337,15 +1424,6 @@ task.spawn(function()
 			clearAllHitboxes()
 		end
 		task.wait(CONFIG.HitboxRefreshInterval)
-	end
-end)
-
-task.spawn(function()
-	while running do
-		if autoWireEnabled then
-			safe("auto wire", autoWireStep)
-		end
-		task.wait(CONFIG.WireInterval)
 	end
 end)
 
