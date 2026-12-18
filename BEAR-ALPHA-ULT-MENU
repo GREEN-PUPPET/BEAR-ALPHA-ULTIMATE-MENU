@@ -81,8 +81,9 @@ end
 for _, parent in ipairs({ CoreGui, playerGui, guiContainer }) do
 	destroyNamed(parent, guiName)
 	destroyNamed(parent, quidzHudName)
-	destroyNamed(parent, legacyStorageName) -- also stops the loops of the previous version of this script
+	destroyNamed(parent, legacyStorageName)
 end
+destroyNamed(playerGui, "ColorCodeGui")
 
 -- ===== Load Rayfield =====
 local okRayfield, Rayfield = pcall(function()
@@ -103,6 +104,7 @@ local connections = {}
 
 local hitboxSize = 5
 local hitboxEnabled = false
+local useHitboxProxy = true -- true = welded proxy box (prevents HRP freeze), false = resize HRP directly
 local bringSurvivorsEnabled = false
 local autoWireEnabled = false
 local infStaminaEnabled = false
@@ -110,6 +112,7 @@ local playerEspEnabled = false
 local puzzleEspEnabled = false
 
 local originalHitboxes = {} -- [BasePart] = { Size, Transparency, CanCollide, Massless }
+local hitboxProxies = {} -- [BasePart] = BasePart (proxy welded to HRP)
 local sprintModule = nil -- the game's sprint module table, found through getloadedmodules
 local nextSprintSearch = 0
 local sprintNotified = false
@@ -165,7 +168,6 @@ local ROLE_COLORS = {
 }
 
 -- ===== Name matching (whole words, not substrings) =====
--- "WirePuzzle2" -> {wire, puzzle}. Substring matching is what made "Refuse", "Diffuse" or "Activity" look like puzzles.
 local tokenCache = {}
 local tokenCacheSize = 0
 
@@ -193,11 +195,11 @@ local function tokenize(text)
 end
 
 local PUZZLE_RULES = {
-	{ label = "Wire Puzzle", color = ESP_COLORS.Wire, words = {}, names = { "wire" }, ignoreSize = true }, -- Models named exactly "Wire" (seen in the Explorer)
-	{ label = "Color Code", color = ESP_COLORS.TV, words = {}, ignoreSize = true }, -- placed by registerKnownPuzzles, never matched by name
+	{ label = "Wire Puzzle", color = ESP_COLORS.Wire, words = {}, names = { "wire" }, ignoreSize = true },
+	{ label = "Color Code", color = ESP_COLORS.TV, words = {}, ignoreSize = true },
 	{ label = "TV Puzzle", color = ESP_COLORS.TV, words = { "tv", "television" } },
 	{ label = "Altar", color = ESP_COLORS.Altar, words = { "altar" } },
-	{ label = "Cheese", color = ESP_COLORS.Cheese, words = {} }, -- only CheeseAltar.Items children (registerKnownPuzzles); no name matching, so the lobby cheese is ignored
+	{ label = "Cheese", color = ESP_COLORS.Cheese, words = {} },
 	{ label = "Puzzle", color = ESP_COLORS.Puzzle, words = { "wire", "wires", "puzzle", "keypad", "fuse", "fuses", "lever", "generator" } },
 }
 for _, rule in ipairs(PUZZLE_RULES) do
@@ -248,7 +250,6 @@ local function classifyByName(name)
 	if cached ~= nil then
 		return cached or nil
 	end
-	-- exact names win over word matches
 	local rule = nil
 	local lowered = string.lower(name)
 	for _, candidate in ipairs(PUZZLE_RULES) do
@@ -262,7 +263,6 @@ local function classifyByName(name)
 	return rule or nil
 end
 
--- Prompts and click detectors are classified from their own ActionText/ObjectText plus a few ancestor names.
 local function interactableTokens(inst)
 	local combined = {}
 	local function add(text)
@@ -295,15 +295,15 @@ local function classifyInteractable(inst)
 	return matchRule(tokens)
 end
 
--- ===== Workspace index (event driven; replaces GetDescendants() every tick) =====
+-- ===== Workspace index =====
 local index = {
-	prompts = {}, -- [ProximityPrompt] = true
-	clicks = {}, -- [ClickDetector] = true
-	spawns = {}, -- [SpawnLocation] = true
-	roots = { colorCode = {}, cheeseAltar = {}, wire = {} }, -- known puzzle roots, found by name anywhere in workspace
+	prompts = {},
+	clicks = {},
+	spawns = {},
+	roots = { colorCode = {}, cheeseAltar = {}, wire = {} },
 }
 local KNOWN_ROOTS = { ColorCode = "colorCode", CheeseAltar = "cheeseAltar", Wire = "wire" }
-local puzzleTargets = {} -- [Model | BasePart] = { rule = rule, prompt = ProximityPrompt | ClickDetector | nil, forceVisible = boolean | nil, ignoreSize = boolean | nil }
+local puzzleTargets = {}
 
 local function isInsideCharacter(inst)
 	local current = inst
@@ -400,7 +400,6 @@ local function roleFromString(text)
 	return nil
 end
 
--- Returns role, color, reason. The reason string shows up in the diagnostics dump.
 local function getPlayerRole(plr)
 	local team = plr.Team
 	if team then
@@ -455,8 +454,24 @@ local function getPlayerRole(plr)
 	return "Survivor", ROLE_COLORS.Survivor, "fallback (no rule matched)"
 end
 
--- ===== BEAR: Hitbox Expander (Survivor side) =====
-local function restoreHitboxPart(part)
+-- ===== BEAR: Hitbox Expander (Survivor side, freeze-safe) =====
+local function destroyProxyFor(hrp)
+	local proxy = hitboxProxies[hrp]
+	if proxy then
+		pcall(function()
+			proxy:Destroy()
+		end)
+		hitboxProxies[hrp] = nil
+	end
+end
+
+local function clearAllProxies()
+	for hrp in pairs(hitboxProxies) do
+		destroyProxyFor(hrp)
+	end
+end
+
+local function restoreRootPartOnly(part)
 	local saved = originalHitboxes[part]
 	if saved then
 		pcall(function()
@@ -471,10 +486,44 @@ local function restoreHitboxPart(part)
 	end
 end
 
+local function restoreHitboxPart(part)
+	destroyProxyFor(part)
+	restoreRootPartOnly(part)
+end
+
 local function clearAllHitboxes()
 	for part in pairs(originalHitboxes) do
-		restoreHitboxPart(part)
+		restoreRootPartOnly(part)
 	end
+	clearAllProxies()
+end
+
+local function ensureProxy(hrp, sizeStuds)
+	local proxy = hitboxProxies[hrp]
+	if not proxy or not proxy.Parent then
+		proxy = Instance.new("Part")
+		proxy.Name = "BearHitboxProxy"
+		proxy.Shape = Enum.PartType.Block
+		proxy.Anchored = false
+		proxy.CanCollide = false
+		proxy.CanTouch = false
+		proxy.CanQuery = true
+		proxy.Massless = true
+		proxy.Material = Enum.Material.ForceField
+		proxy.Color = Color3.fromRGB(255, 70, 70)
+		proxy.CFrame = hrp.CFrame
+		proxy.Parent = espStorage
+
+		local weld = Instance.new("WeldConstraint")
+		weld.Part0 = hrp
+		weld.Part1 = proxy
+		weld.Parent = proxy
+
+		hitboxProxies[hrp] = proxy
+	end
+
+	proxy.Size = Vector3.new(sizeStuds, sizeStuds, sizeStuds)
+	proxy.Transparency = 0.75
 end
 
 local function updateSurvivorHitboxes()
@@ -493,28 +542,38 @@ local function updateSurvivorHitboxes()
 
 			if role == "Survivor" and hrp and hrp:IsA("BasePart") and hum and hum.Health > 0 then
 				activeTargets[hrp] = true
-				if not originalHitboxes[hrp] then
-					originalHitboxes[hrp] = {
-						Size = hrp.Size,
-						Transparency = hrp.Transparency,
-						CanCollide = hrp.CanCollide,
-						Massless = hrp.Massless,
-					}
-				end
 
-				pcall(function()
-					hrp.Size = Vector3.new(hitboxSize, hitboxSize, hitboxSize)
-					hrp.Transparency = 0.75
-					hrp.CanCollide = false
-					hrp.Massless = true
-				end)
+				if useHitboxProxy then
+					restoreRootPartOnly(hrp)
+					pcall(ensureProxy, hrp, hitboxSize)
+				else
+					destroyProxyFor(hrp)
+					if not originalHitboxes[hrp] then
+						originalHitboxes[hrp] = {
+							Size = hrp.Size,
+							Transparency = hrp.Transparency,
+							CanCollide = hrp.CanCollide,
+							Massless = hrp.Massless,
+						}
+					end
+					pcall(function()
+						hrp.Size = Vector3.new(hitboxSize, hitboxSize, hitboxSize)
+						hrp.Transparency = 0.75
+						hrp.CanCollide = false
+					end)
+				end
 			end
 		end
 	end
 
 	for part in pairs(originalHitboxes) do
 		if not activeTargets[part] then
-			restoreHitboxPart(part)
+			restoreRootPartOnly(part)
+		end
+	end
+	for hrp in pairs(hitboxProxies) do
+		if not activeTargets[hrp] then
+			destroyProxyFor(hrp)
 		end
 	end
 end
@@ -547,10 +606,7 @@ local function bringAllSurvivorsStep()
 	end
 end
 
--- ===== SURVIVOR: Auto Wire Puzzle (method taken from Alpha Gui V13) =====
--- Structure used by Alpha Gui: Model named "Wire" -> "Wires" folder -> BaseParts with a ClickDetector.
--- Wire models are found by name anywhere in workspace (they may not be under workspace.Map).
--- Each wire is clicked until its Color changes (max 20 clicks, 0.15s apart).
+-- ===== SURVIVOR: Auto Wire Puzzle =====
 local wireRun = 0
 
 local function runAutoWire()
@@ -601,8 +657,6 @@ local function runAutoWire()
 end
 
 -- ===== SURVIVOR: Infinite Stamina =====
--- Same method as the working Alpha Gui script: the game keeps sprint state in a ModuleScript table
--- with the fields Current, SprintAction and SprintStats; Current.Value is refilled to SprintStats.Stamina.Max.
 local function findSprintModule()
 	if typeof(getloadedmodules) ~= "function" then
 		return nil
@@ -652,7 +706,7 @@ local function applySprintBoost()
 		sprintModule.Current.Value = sprintModule.SprintStats.Stamina.Max
 	end)
 	if not ok then
-		sprintModule = nil -- stale after a respawn or module reload; search again on the next pass
+		sprintModule = nil
 	end
 end
 
@@ -766,7 +820,7 @@ local function getTargetPosition(target)
 	return nil
 end
 
-local sizeCache = setmetatable({}, { __mode = "k" }) -- [target] = { value, time }
+local sizeCache = setmetatable({}, { __mode = "k" })
 local function getMaxExtent(target)
 	local now = os.clock()
 	local cached = sizeCache[target]
@@ -827,9 +881,6 @@ local function createPuzzleEntry(target, rule, adornee, forceVisible)
 	return entry
 end
 
--- Structure seen in the Explorer: CheeseAltar (Folder) -> Items (Folder) -> Item (Model: Cheese, Detect) and Base (Model).
--- ColorCode -> Base and CodePositions.Clue comes from Alpha Gui V13. The clue part is made visible (Transparency 0)
--- while the ESP is on and restored when it is turned off. Roots are found by name anywhere in workspace.
 local function registerTarget(target, rule, forceVisible)
 	if target and (target:IsA("BasePart") or target:IsA("Model")) and not puzzleTargets[target] then
 		puzzleTargets[target] = { rule = rule, forceVisible = forceVisible, ignoreSize = true }
@@ -884,7 +935,6 @@ local function updatePuzzleEsp()
 		return a.dist < b.dist
 	end)
 
-	-- Pass 1: which candidates are drawable at all (not a character part, not huge, has a part to attach a label to).
 	local valid = {}
 	for _, candidate in ipairs(candidates) do
 		local target = candidate.target
@@ -896,7 +946,6 @@ local function updatePuzzleEsp()
 		end
 	end
 
-	-- Pass 2: nearest first, skip anything whose ancestor is already drawable (one marker per puzzle, not per child part).
 	local wanted = {}
 	local accepted = 0
 	for _, candidate in ipairs(candidates) do
@@ -944,7 +993,7 @@ end
 local fullbrightEnabled = false
 local savedLighting = {}
 local fullbrightConnections = {}
-local FULLBRIGHT = { ClockTime = 14, Brightness = 5, FogEnd = 100000 } -- values from Alpha Gui V13
+local FULLBRIGHT = { ClockTime = 14, Brightness = 5, FogEnd = 100000 }
 
 local function applyFullbright()
 	for prop, value in pairs(FULLBRIGHT) do
@@ -984,8 +1033,6 @@ local function setFullbright(enabled)
 end
 
 -- ===== MAIN: Quidz earned HUD (movable) =====
--- Money label path comes from Alpha Gui V13: PlayerGui.GameUI.LeftHandButtons.MoneyDisplay.Label (not re-checked).
--- Shows only the quidz earned since the toggle was switched on. Drag it with mouse or touch.
 local UserInputService = game:GetService("UserInputService")
 local quidzHud = nil
 local quidzRun = 0
@@ -1108,7 +1155,7 @@ local function startQuidzHud()
 		while running and quidzRun == myRun and gui.Parent do
 			local current = parseMoney(moneyLabel.Text)
 			local earned = current - startMoney
-			if earned < 0 then -- money was spent; rebase instead of showing a negative total
+			if earned < 0 then
 				startMoney = current
 				earned = 0
 			end
@@ -1118,8 +1165,7 @@ local function startQuidzHud()
 	end)
 end
 
--- ===== MAIN: Artic Valley helper (credits: (.mond24.) (skibidicrisis.)) =====
--- Executes the remote script every time the button is pressed.
+-- ===== MAIN: Artic Valley helper =====
 local arcticBusy = false
 
 local function loadArcticHelper()
@@ -1203,50 +1249,266 @@ local function loadMapVoteScript()
 	end)
 end
 
--- ===== SURVIVOR: Color code =====
--- Path from Alpha Gui V13: ColorCode.CodePositions.Clue.Note.Frame, children "1".."4" hold the clue Text.
-local function readColorCode()
-	local node = nil
-	for root in pairs(index.roots.colorCode) do
-		if root.Parent then
-			node = root
-			break
-		end
-	end
-	if not node then
-		return nil, "No object named ColorCode found in workspace"
-	end
-	for _, name in ipairs({ "CodePositions", "Clue", "Note", "Frame" }) do
-		node = node:FindFirstChild(name)
-		if not node then
-			return nil, "Missing '" .. name .. "' under ColorCode (expected CodePositions.Clue.Note.Frame)"
-		end
-	end
-
-	local parts = {}
-	for i = 1, 4 do
-		local clue = node:FindFirstChild(tostring(i))
-		local okText, text = pcall(function()
-			return clue and clue.Text
-		end)
-		if not okText or type(text) ~= "string" or text == "" then
-			return nil, "Clue " .. i .. " not found or has no text yet"
-		end
-		parts[i] = text
-	end
-	return parts
-end
-
-local function showColorCode()
-	local parts, reason = readColorCode()
-	if not parts then
-		warn("[BEAR] Color code: " .. tostring(reason))
-		Rayfield:Notify({ Title = "Color code", Content = tostring(reason), Duration = 6 })
+-- ===== SURVIVOR: Auto Color Code Panel (from Bear [Alpha] Hub) =====
+local function openAutoColorCodePanel()
+	if not fireClick then
+		Rayfield:Notify({
+			Title = "Color Code",
+			Content = "This executor has no fireclickdetector, so auto-solving cannot click pads.",
+			Duration = 6,
+		})
 		return
 	end
-	local text = table.concat(parts, " - ")
-	print("[BEAR] Color code: " .. text)
-	Rayfield:Notify({ Title = "Color code", Content = text, Duration = 12 })
+
+	if playerGui:FindFirstChild("ColorCodeGui") then
+		playerGui.ColorCodeGui:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "ColorCodeGui"
+	gui.ResetOnSpawn = false
+	gui.Parent = playerGui
+
+	local frame = Instance.new("Frame")
+	frame.Name = "MainFrame"
+	frame.Size = UDim2.new(0, 300, 0, 200)
+	frame.Position = UDim2.new(0.5, -150, 0.1, 0)
+	frame.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+	frame.BorderSizePixel = 0
+	frame.Active = true
+	frame.Draggable = true
+	frame.Parent = gui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = frame
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, 0, 0, 30)
+	title.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+	title.Text = "Color Code Panel"
+	title.TextColor3 = Color3.new(1, 1, 1)
+	title.Font = Enum.Font.SourceSansBold
+	title.TextSize = 18
+	title.Parent = frame
+
+	local titleCorner = Instance.new("UICorner")
+	titleCorner.CornerRadius = UDim.new(0, 10)
+	titleCorner.Parent = title
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.new(0, 30, 0, 30)
+	closeBtn.Position = UDim2.new(1, -35, 0, 0)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
+	closeBtn.Text = "X"
+	closeBtn.TextColor3 = Color3.new(1, 1, 1)
+	closeBtn.Font = Enum.Font.SourceSansBold
+	closeBtn.TextSize = 18
+	closeBtn.Parent = frame
+
+	local closeCorner = Instance.new("UICorner")
+	closeCorner.CornerRadius = UDim.new(0, 10)
+	closeCorner.Parent = closeBtn
+
+	local codeLabel = Instance.new("TextLabel", frame)
+	codeLabel.Size = UDim2.new(0.9, 0, 0, 40)
+	codeLabel.Position = UDim2.new(0.05, 0, 0.2, 0)
+	codeLabel.BackgroundTransparency = 1
+	codeLabel.TextColor3 = Color3.new(1, 1, 1)
+	codeLabel.TextScaled = true
+	codeLabel.Font = Enum.Font.SourceSansBold
+	codeLabel.Text = "Searching..."
+
+	local statusLabel = Instance.new("TextLabel", frame)
+	statusLabel.Size = UDim2.new(0.9, 0, 0, 25)
+	statusLabel.Position = UDim2.new(0.05, 0, 0.52, 0)
+	statusLabel.BackgroundTransparency = 1
+	statusLabel.TextColor3 = Color3.fromRGB(150, 255, 150)
+	statusLabel.TextScaled = true
+	statusLabel.Font = Enum.Font.SourceSans
+	statusLabel.Text = "Solver: Idle"
+
+	local teleportBtn = Instance.new("TextButton", frame)
+	teleportBtn.Size = UDim2.new(0.8, 0, 0, 40)
+	teleportBtn.Position = UDim2.new(0.1, 0, 0.68, 0)
+	teleportBtn.BackgroundColor3 = Color3.fromRGB(50, 150, 50)
+	teleportBtn.TextColor3 = Color3.new(1, 1, 1)
+	teleportBtn.TextScaled = true
+	teleportBtn.Font = Enum.Font.SourceSansBold
+	teleportBtn.Text = "Teleport to Pads"
+
+	local btnCorner = Instance.new("UICorner")
+	btnCorner.CornerRadius = UDim.new(0, 8)
+	btnCorner.Parent = teleportBtn
+
+	env.ColorCodeActive = true
+
+	closeBtn.MouseButton1Click:Connect(function()
+		env.ColorCodeActive = false
+		gui:Destroy()
+	end)
+
+	local function getColorCodeRoot()
+		for root in pairs(index.roots.colorCode) do
+			if root.Parent then
+				return root
+			end
+		end
+		local map = workspace:FindFirstChild("Map")
+		return map and map:FindFirstChild("ColorCode")
+	end
+
+	teleportBtn.MouseButton1Click:Connect(function()
+		local colorCode = getColorCodeRoot()
+		local target = colorCode and colorCode:FindFirstChild("Base")
+		target = target and target:FindFirstChild("RootPart")
+		if target and target:IsA("BasePart") then
+			local hrp = getRootPart(player.Character)
+			if hrp then
+				hrp.CFrame = target.CFrame + Vector3.new(0, 2, 0)
+			end
+		end
+	end)
+
+	local function getClueFrame(colorCodeFolder)
+		if not colorCodeFolder then return nil end
+		local cp = colorCodeFolder:FindFirstChild("CodePositions")
+		if not cp then return nil end
+
+		local noteObj = cp:FindFirstChild("Clue") or cp:FindFirstChild("Note")
+		if noteObj then
+			local noteInner = noteObj:FindFirstChild("Note") or noteObj
+			return noteInner:FindFirstChild("Frame")
+		end
+		return nil
+	end
+
+	local function updateCodeLabel()
+		local colorCodeFolder = getColorCodeRoot()
+		local frameObj = getClueFrame(colorCodeFolder)
+
+		if frameObj then
+			local p = {
+				frameObj:FindFirstChild("1"),
+				frameObj:FindFirstChild("2"),
+				frameObj:FindFirstChild("3"),
+				frameObj:FindFirstChild("4"),
+			}
+			if p[1] and p[2] and p[3] and p[4] then
+				codeLabel.Text = p[1].Text .. " " .. p[2].Text .. " " .. p[3].Text .. " " .. p[4].Text
+				return
+			end
+		end
+		codeLabel.Text = "Code Not Found!"
+	end
+
+	local function burstSolve(buttonsBase, clueFrame)
+		local solvedCount = 0
+		for i = 1, 4 do
+			if not env.ColorCodeActive or not running then break end
+
+			local btn = buttonsBase:FindFirstChild(tostring(i))
+			local clue = clueFrame:FindFirstChild(tostring(i))
+
+			if btn and clue then
+				local btnNote = btn:FindFirstChild("Note")
+				local btnLabel = btnNote and btnNote:FindFirstChild("Label")
+				local click = btn:FindFirstChildOfClass("ClickDetector")
+
+				if btnLabel and click then
+					local target = clue.Text
+					local attempts = 0
+
+					while btnLabel.Text ~= target and attempts < 16 do
+						if not env.ColorCodeActive or not running then break end
+
+						local lastText = btnLabel.Text
+						pcall(fireClick, click)
+						attempts += 1
+
+						local timeout = 0
+						while btnLabel.Text == lastText and timeout < 10 do
+							task.wait(0.05)
+							timeout += 1
+						end
+					end
+
+					if btnLabel.Text == target then
+						solvedCount += 1
+					end
+				end
+			end
+		end
+		return solvedCount
+	end
+
+	local function isNearBase()
+		local hrp = getRootPart(player.Character)
+		if not hrp then return false end
+
+		local base = getColorCodeRoot()
+		base = base and base:FindFirstChild("Base")
+		if not base then return false end
+
+		local distance = (hrp.Position - base:GetPivot().Position).Magnitude
+		return distance <= 15
+	end
+
+	local function allClickDetectorsRemoved(buttonsBase)
+		for i = 1, 4 do
+			local btn = buttonsBase:FindFirstChild(tostring(i))
+			if btn and btn:FindFirstChildOfClass("ClickDetector") then
+				return false
+			end
+		end
+		return true
+	end
+
+	task.spawn(function()
+		local solved = false
+		while env.ColorCodeActive and running and gui.Parent do
+			if not isNearBase() then
+				solved = false
+				statusLabel.Text = "Solver: Approach Puzzle Area"
+				statusLabel.TextColor3 = Color3.fromRGB(255, 120, 80)
+				task.wait(1)
+				continue
+			end
+
+			local colorCode = getColorCodeRoot()
+			if colorCode then
+				local buttonsBase = colorCode:FindFirstChild("Base") and colorCode.Base:FindFirstChild("Buttons")
+				local clueFrame = getClueFrame(colorCode)
+
+				if buttonsBase and clueFrame then
+					if allClickDetectorsRemoved(buttonsBase) then
+						if not solved then
+							statusLabel.Text = "Solver: Puzzle Finished!"
+							statusLabel.TextColor3 = Color3.fromRGB(100, 255, 100)
+							solved = true
+						end
+					elseif not solved then
+						statusLabel.Text = "Solver: Matching colors..."
+						statusLabel.TextColor3 = Color3.fromRGB(255, 200, 80)
+
+						local solvedCount = burstSolve(buttonsBase, clueFrame)
+						if solvedCount == 4 then
+							statusLabel.Text = "Solver: Successfully Solved!"
+							statusLabel.TextColor3 = Color3.fromRGB(100, 255, 100)
+							solved = true
+						end
+						updateCodeLabel()
+					end
+				else
+					statusLabel.Text = "Solver: Waiting for game map setup..."
+					statusLabel.TextColor3 = Color3.fromRGB(180, 180, 180)
+				end
+			end
+			task.wait(0.5)
+		end
+	end)
+
+	print("Bear [Alpha] Hub!: Color Code Script Executed")
 end
 
 -- ===== Shutdown =====
@@ -1256,6 +1518,8 @@ local function shutdown()
 	end
 	running = false
 	autoWireEnabled = false
+	hitboxEnabled = false
+	env.ColorCodeActive = false
 	wireRun = wireRun + 1
 	for _, connection in ipairs(connections) do
 		pcall(function()
@@ -1263,6 +1527,7 @@ local function shutdown()
 		end)
 	end
 	table.clear(connections)
+	destroyNamed(playerGui, "ColorCodeGui")
 	pcall(clearAllHitboxes)
 	pcall(stopQuidzHud)
 	pcall(setFullbright, false)
@@ -1320,7 +1585,7 @@ else
 end
 
 local MainTab = Window:CreateTab("Main", 4483362458)
-local BearTab = Window:CreateTab("BEAR", 17868011535) -- icon id taken from the Bear tab of Alpha Gui V13
+local BearTab = Window:CreateTab("BEAR", 17868011535)
 local SurvivorTab = Window:CreateTab("SURVIVOR", 4483362458)
 local EspTab = Window:CreateTab("ESP", 4483362458)
 
@@ -1410,6 +1675,18 @@ BearTab:CreateToggle({
 })
 
 BearTab:CreateToggle({
+	Name = "Proxy Hitbox (No Freeze)",
+	CurrentValue = true,
+	Flag = "SurvivorHitboxProxyToggle",
+	Callback = function(Value)
+		useHitboxProxy = Value
+		if hitboxEnabled then
+			safe("hitbox", updateSurvivorHitboxes)
+		end
+	end,
+})
+
+BearTab:CreateToggle({
 	Name = "Bring all survivors",
 	CurrentValue = false,
 	Flag = "BringAllSurvivorsToggle",
@@ -1443,9 +1720,9 @@ SurvivorTab:CreateToggle({
 })
 
 SurvivorTab:CreateButton({
-	Name = "Color code",
+	Name = "Auto color code",
 	Callback = function()
-		safe("color code", showColorCode)
+		safe("auto color code", openAutoColorCodePanel)
 	end,
 })
 
@@ -1514,7 +1791,7 @@ task.spawn(function()
 	while running do
 		if hitboxEnabled then
 			safe("hitbox", updateSurvivorHitboxes)
-		elseif next(originalHitboxes) ~= nil then
+		elseif next(originalHitboxes) ~= nil or next(hitboxProxies) ~= nil then
 			clearAllHitboxes()
 		end
 		task.wait(CONFIG.HitboxRefreshInterval)
