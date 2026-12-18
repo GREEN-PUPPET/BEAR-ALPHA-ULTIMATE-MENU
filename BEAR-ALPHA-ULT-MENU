@@ -159,6 +159,10 @@ local ESP_COLORS = {
 	Altar = Color3.fromRGB(185, 85, 255),
 	TV = Color3.fromRGB(55, 235, 255),
 	Wire = Color3.fromRGB(255, 70, 70),
+	Painting = Color3.fromRGB(255, 140, 0),
+	PinkSquash = Color3.fromRGB(255, 105, 180),
+	Smoke = Color3.fromRGB(200, 200, 200),
+	VHS = Color3.fromRGB(150, 0, 255),
 }
 
 local ROLE_COLORS = {
@@ -201,6 +205,10 @@ local PUZZLE_RULES = {
 	{ label = "Altar", color = ESP_COLORS.Altar, words = { "altar" } },
 	{ label = "Cheese", color = ESP_COLORS.Cheese, words = {} },
 	{ label = "Puzzle", color = ESP_COLORS.Puzzle, words = { "wire", "wires", "puzzle", "keypad", "fuse", "fuses", "lever", "generator" } },
+	{ label = "Painting", color = ESP_COLORS.Painting, words = { "painting" }, names = { "Painting" }, ignoreSize = true },
+	{ label = "Pink Squash", color = ESP_COLORS.PinkSquash, words = { "pinksquash", "squash" }, names = { "PinkSquash" }, ignoreSize = true },
+	{ label = "Smoke", color = ESP_COLORS.Smoke, words = { "smoke" }, names = { "Smoke" }, ignoreSize = true },
+	{ label = "VHS", color = ESP_COLORS.VHS, words = { "memory", "vhs", "tape" }, names = { "Memory" }, ignoreSize = true },
 }
 for _, rule in ipairs(PUZZLE_RULES) do
 	rule.set = toSet(rule.words)
@@ -217,6 +225,10 @@ end
 local COLOR_CODE_RULE = ruleByLabel("Color Code")
 local ALTAR_RULE = ruleByLabel("Altar")
 local CHEESE_RULE = ruleByLabel("Cheese")
+local PAINTING_RULE = ruleByLabel("Painting")
+local PINK_SQUASH_RULE = ruleByLabel("Pink Squash")
+local SMOKE_RULE = ruleByLabel("Smoke")
+local VHS_RULE = ruleByLabel("VHS")
 
 local EXCLUDE_WORDS = toSet({ "door", "vote" })
 
@@ -300,9 +312,9 @@ local index = {
 	prompts = {},
 	clicks = {},
 	spawns = {},
-	roots = { colorCode = {}, cheeseAltar = {}, wire = {} },
+	roots = { colorCode = {}, cheeseAltar = {}, wire = {}, painting = {}, pinkSquash = {}, smoke = {}, memory = {} },
 }
-local KNOWN_ROOTS = { ColorCode = "colorCode", CheeseAltar = "cheeseAltar", Wire = "wire" }
+local KNOWN_ROOTS = { ColorCode = "colorCode", CheeseAltar = "cheeseAltar", Wire = "wire", Painting = "painting", PinkSquash = "pinkSquash", Smoke = "smoke", Memory = "memory" }
 local puzzleTargets = {}
 
 local function isInsideCharacter(inst)
@@ -329,7 +341,7 @@ end
 
 local function indexInstance(inst)
 	local rootKind = KNOWN_ROOTS[inst.Name]
-	if rootKind and (rootKind ~= "wire" or inst:IsA("Model")) then
+	if rootKind and (rootKind == "colorCode" or rootKind == "cheeseAltar" or inst:IsA("Model")) then
 		index.roots[rootKind][inst] = true
 	end
 
@@ -904,6 +916,36 @@ local function registerKnownPuzzles()
 					registerTarget(item, CHEESE_RULE, false)
 				end
 			end
+		end
+	end
+	for root in pairs(index.roots.painting) do
+		if root.Parent then
+			local models = root:FindFirstChild("Models")
+			if models then
+				for _, model in ipairs(models:GetChildren()) do
+					registerTarget(model:FindFirstChild("Painting"), PAINTING_RULE, true)
+				end
+			end
+		end
+	end
+	for root in pairs(index.roots.pinkSquash) do
+		if root.Parent then
+			registerTarget(root:FindFirstChild("Pink"), PINK_SQUASH_RULE, true)
+		end
+	end
+	for root in pairs(index.roots.smoke) do
+		if root.Parent then
+			for _, child in ipairs(root:GetChildren()) do
+				registerTarget(child, SMOKE_RULE, false)
+			end
+		end
+	end
+	-- VHS / Memory: remote-only puzzle, no local solve state to read beyond presence.
+	-- ESP just marks the puzzle root once "Memory" exists under Map; the actual
+	-- correct/incorrect check happens server-side via the Event remote in MemoryQuestion.
+	for root in pairs(index.roots.memory) do
+		if root.Parent then
+			registerTarget(root, VHS_RULE, false)
 		end
 	end
 end
@@ -1555,6 +1597,47 @@ env[SHUTDOWN_KEY] = shutdown
 -- ===== UI =====
 local Window = Rayfield:CreateWindow({
 	Name = "BEAR ultimate GUI",
+	Theme = {
+		TextColor = Color3.fromRGB(240, 232, 234),
+
+		Background = Color3.fromRGB(10, 8, 9),
+		Topbar = Color3.fromRGB(18, 10, 12),
+		Shadow = Color3.fromRGB(5, 4, 4),
+
+		NotificationBackground = Color3.fromRGB(18, 10, 12),
+		NotificationActionsBackground = Color3.fromRGB(145, 22, 42),
+
+		TabBackground = Color3.fromRGB(24, 14, 16),
+		TabStroke = Color3.fromRGB(58, 18, 26),
+		TabBackgroundSelected = Color3.fromRGB(128, 20, 38),
+		TabTextColor = Color3.fromRGB(210, 195, 198),
+		SelectedTabTextColor = Color3.fromRGB(255, 245, 246),
+
+		ElementBackground = Color3.fromRGB(20, 13, 15),
+		ElementBackgroundHover = Color3.fromRGB(32, 16, 20),
+		SecondaryElementBackground = Color3.fromRGB(14, 9, 10),
+		ElementStroke = Color3.fromRGB(68, 20, 30),
+		SecondaryElementStroke = Color3.fromRGB(48, 15, 22),
+
+		SliderBackground = Color3.fromRGB(38, 14, 19),
+		SliderProgress = Color3.fromRGB(150, 24, 46),
+		SliderStroke = Color3.fromRGB(185, 36, 62),
+
+		ToggleBackground = Color3.fromRGB(28, 16, 19),
+		ToggleEnabled = Color3.fromRGB(150, 24, 46),
+		ToggleDisabled = Color3.fromRGB(65, 55, 58),
+		ToggleEnabledStroke = Color3.fromRGB(190, 40, 65),
+		ToggleDisabledStroke = Color3.fromRGB(85, 72, 76),
+		ToggleEnabledOuterStroke = Color3.fromRGB(110, 22, 38),
+		ToggleDisabledOuterStroke = Color3.fromRGB(48, 40, 42),
+
+		DropdownSelected = Color3.fromRGB(44, 16, 22),
+		DropdownUnselected = Color3.fromRGB(20, 13, 15),
+
+		InputBackground = Color3.fromRGB(18, 11, 13),
+		InputStroke = Color3.fromRGB(78, 22, 34),
+		PlaceholderColor = Color3.fromRGB(155, 132, 137),
+	},
 	LoadingTitle = "BEAR ultimate GUI",
 	LoadingSubtitle = "by @totaalnajar",
 	ConfigurationSaving = {
