@@ -15,6 +15,7 @@ local legacyStorageName = "BearUltimateEspStorage"
 local quidzHudName = "BearAlphaUltimateGuiQuidzHud"
 local TELEPORT_SCRIPT_URL = "https://raw.githubusercontent.com/GREEN-PUPPET/Bear-alpha-voter/main/Bear-alpha-voter-V2"
 local ARCTIC_URL = "https://pastebin.com/raw/MvZLF8Wz"
+local DISCORD_LINK = "discordapp.com/users/1199805026722398421"
 local SHUTDOWN_KEY = "__BearAlphaUltimateShutdown"
 
 local env = (typeof(getgenv) == "function" and getgenv()) or _G
@@ -144,7 +145,7 @@ espStorage.Name = legacyStorageName
 espStorage.Parent = guiContainer
 
 local playerEspCache = {} -- [Player] = { highlight, billboard, label }
-local puzzleEspCache = {} -- [Instance] = { highlight, billboard, label }
+local puzzleEspCache = {} -- [Instance] = { highlight, billboard, label, restore }
 
 local ESP_COLORS = {
 	Bear = Color3.fromRGB(255, 50, 50),
@@ -154,6 +155,7 @@ local ESP_COLORS = {
 	Cheese = Color3.fromRGB(255, 175, 35),
 	Altar = Color3.fromRGB(185, 85, 255),
 	TV = Color3.fromRGB(55, 235, 255),
+	Wire = Color3.fromRGB(255, 70, 70),
 }
 
 local ROLE_COLORS = {
@@ -191,16 +193,28 @@ local function tokenize(text)
 end
 
 local PUZZLE_RULES = {
-	{ label = "Color Code", color = ESP_COLORS.TV, words = {}, names = { "colorcode" } }, -- workspace.Map.ColorCode in the working script
+	{ label = "Wire Puzzle", color = ESP_COLORS.Wire, words = {}, names = { "wire" }, ignoreSize = true }, -- Models named exactly "Wire" (seen in the Explorer)
+	{ label = "Color Code", color = ESP_COLORS.TV, words = {}, ignoreSize = true }, -- placed by registerKnownPuzzles, never matched by name
 	{ label = "TV Puzzle", color = ESP_COLORS.TV, words = { "tv", "television" } },
 	{ label = "Altar", color = ESP_COLORS.Altar, words = { "altar" } },
-	{ label = "Cheese", color = ESP_COLORS.Cheese, words = { "cheese" } },
+	{ label = "Cheese", color = ESP_COLORS.Cheese, words = {} }, -- only CheeseAltar.Items children (registerKnownPuzzles); no name matching, so the lobby cheese is ignored
 	{ label = "Puzzle", color = ESP_COLORS.Puzzle, words = { "wire", "wires", "puzzle", "keypad", "fuse", "fuses", "lever", "generator" } },
 }
 for _, rule in ipairs(PUZZLE_RULES) do
 	rule.set = toSet(rule.words)
 	rule.nameSet = toSet(rule.names or {})
 end
+local function ruleByLabel(label)
+	for _, rule in ipairs(PUZZLE_RULES) do
+		if rule.label == label then
+			return rule
+		end
+	end
+	error("missing puzzle rule " .. label)
+end
+local COLOR_CODE_RULE = ruleByLabel("Color Code")
+local ALTAR_RULE = ruleByLabel("Altar")
+local CHEESE_RULE = ruleByLabel("Cheese")
 
 local EXCLUDE_WORDS = toSet({ "door", "vote" })
 
@@ -234,17 +248,16 @@ local function classifyByName(name)
 	if cached ~= nil then
 		return cached or nil
 	end
-	local rule = matchRule(tokenize(name))
-	if not rule then
-		local lowered = string.lower(name)
-		for _, candidate in ipairs(PUZZLE_RULES) do
-			if candidate.nameSet[lowered] then
-				rule = candidate
-				break
-			end
+	-- exact names win over word matches
+	local rule = nil
+	local lowered = string.lower(name)
+	for _, candidate in ipairs(PUZZLE_RULES) do
+		if candidate.nameSet[lowered] then
+			rule = candidate
+			break
 		end
 	end
-	rule = rule or false
+	rule = rule or matchRule(tokenize(name)) or false
 	nameRuleCache[name] = rule
 	return rule or nil
 end
@@ -287,8 +300,10 @@ local index = {
 	prompts = {}, -- [ProximityPrompt] = true
 	clicks = {}, -- [ClickDetector] = true
 	spawns = {}, -- [SpawnLocation] = true
+	roots = { colorCode = {}, cheeseAltar = {}, wire = {} }, -- known puzzle roots, found by name anywhere in workspace
 }
-local puzzleTargets = {} -- [Model | BasePart] = { rule = rule, prompt = ProximityPrompt | ClickDetector | nil }
+local KNOWN_ROOTS = { ColorCode = "colorCode", CheeseAltar = "cheeseAltar", Wire = "wire" }
+local puzzleTargets = {} -- [Model | BasePart] = { rule = rule, prompt = ProximityPrompt | ClickDetector | nil, forceVisible = boolean | nil, ignoreSize = boolean | nil }
 
 local function isInsideCharacter(inst)
 	local current = inst
@@ -313,6 +328,11 @@ local function getInteractableTarget(inst)
 end
 
 local function indexInstance(inst)
+	local rootKind = KNOWN_ROOTS[inst.Name]
+	if rootKind and (rootKind ~= "wire" or inst:IsA("Model")) then
+		index.roots[rootKind][inst] = true
+	end
+
 	if inst:IsA("ProximityPrompt") or inst:IsA("ClickDetector") then
 		if inst:IsA("ProximityPrompt") then
 			index.prompts[inst] = true
@@ -340,6 +360,9 @@ local function unindexInstance(inst)
 	index.prompts[inst] = nil
 	index.clicks[inst] = nil
 	index.spawns[inst] = nil
+	for _, set in pairs(index.roots) do
+		set[inst] = nil
+	end
 	puzzleTargets[inst] = nil
 end
 
@@ -347,6 +370,9 @@ local function rebuildIndex()
 	table.clear(index.prompts)
 	table.clear(index.clicks)
 	table.clear(index.spawns)
+	for _, set in pairs(index.roots) do
+		table.clear(set)
+	end
 	table.clear(puzzleTargets)
 	local count = 0
 	for _, inst in ipairs(workspace:GetDescendants()) do
@@ -522,7 +548,8 @@ local function bringAllSurvivorsStep()
 end
 
 -- ===== SURVIVOR: Auto Wire Puzzle (method taken from Alpha Gui V13) =====
--- Path used by Alpha Gui: workspace.Map -> children named "Wire" -> "Wires" folder -> BaseParts with a ClickDetector.
+-- Structure used by Alpha Gui: Model named "Wire" -> "Wires" folder -> BaseParts with a ClickDetector.
+-- Wire models are found by name anywhere in workspace (they may not be under workspace.Map).
 -- Each wire is clicked until its Color changes (max 20 clicks, 0.15s apart).
 local wireRun = 0
 
@@ -535,13 +562,16 @@ local function runAutoWire()
 
 	task.spawn(function()
 		while alive() do
-			local map = workspace:FindFirstChild("Map")
-			if map then
-				for _, wireModel in ipairs(map:GetChildren()) do
+			do
+				local wireModels = {}
+				for model in pairs(index.roots.wire) do
+					wireModels[#wireModels + 1] = model
+				end
+				for _, wireModel in ipairs(wireModels) do
 					if not alive() then
 						break
 					end
-					local wiresFolder = wireModel.Name == "Wire" and wireModel:FindFirstChild("Wires")
+					local wiresFolder = wireModel.Parent and wireModel:FindFirstChild("Wires")
 					if wiresFolder then
 						for _, wirePart in ipairs(wiresFolder:GetChildren()) do
 							if not alive() then
@@ -628,6 +658,9 @@ end
 
 -- ===== ESP System =====
 local function destroyEspEntry(entry)
+	if entry.restore then
+		pcall(entry.restore)
+	end
 	if entry.highlight then
 		entry.highlight:Destroy()
 	end
@@ -753,7 +786,7 @@ local function getAdorneePart(target)
 	return target.PrimaryPart or target:FindFirstChildWhichIsA("BasePart", true)
 end
 
-local function createPuzzleEntry(target, rule, adornee)
+local function createPuzzleEntry(target, rule, adornee, forceVisible)
 	local hl = Instance.new("Highlight")
 	hl.Name = "BearPuzzleHL"
 	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
@@ -783,7 +816,45 @@ local function createPuzzleEntry(target, rule, adornee)
 	lbl.Text = rule.label
 	lbl.Parent = bb
 
-	return { highlight = hl, billboard = bb, label = lbl }
+	local entry = { highlight = hl, billboard = bb, label = lbl }
+	if forceVisible and target:IsA("BasePart") then
+		local originalTransparency = target.Transparency
+		target.Transparency = 0
+		entry.restore = function()
+			target.Transparency = originalTransparency
+		end
+	end
+	return entry
+end
+
+-- Structure seen in the Explorer: CheeseAltar (Folder) -> Items (Folder) -> Item (Model: Cheese, Detect) and Base (Model).
+-- ColorCode -> Base and CodePositions.Clue comes from Alpha Gui V13. The clue part is made visible (Transparency 0)
+-- while the ESP is on and restored when it is turned off. Roots are found by name anywhere in workspace.
+local function registerTarget(target, rule, forceVisible)
+	if target and (target:IsA("BasePart") or target:IsA("Model")) and not puzzleTargets[target] then
+		puzzleTargets[target] = { rule = rule, forceVisible = forceVisible, ignoreSize = true }
+	end
+end
+
+local function registerKnownPuzzles()
+	for root in pairs(index.roots.colorCode) do
+		if root.Parent then
+			registerTarget(root:FindFirstChild("Base"), COLOR_CODE_RULE, false)
+			local positions = root:FindFirstChild("CodePositions")
+			registerTarget(positions and positions:FindFirstChild("Clue"), COLOR_CODE_RULE, true)
+		end
+	end
+	for root in pairs(index.roots.cheeseAltar) do
+		if root.Parent then
+			registerTarget(root:FindFirstChild("Base"), ALTAR_RULE, false)
+			local items = root:FindFirstChild("Items")
+			if items then
+				for _, item in ipairs(items:GetChildren()) do
+					registerTarget(item, CHEESE_RULE, false)
+				end
+			end
+		end
+	end
 end
 
 local function updatePuzzleEsp()
@@ -791,6 +862,8 @@ local function updatePuzzleEsp()
 		clearPuzzleEsp()
 		return
 	end
+
+	registerKnownPuzzles()
 
 	local myRoot = getRootPart(player.Character)
 	local camera = workspace.CurrentCamera
@@ -815,7 +888,7 @@ local function updatePuzzleEsp()
 	local valid = {}
 	for _, candidate in ipairs(candidates) do
 		local target = candidate.target
-		if not isInsideCharacter(target) and getMaxExtent(target) <= CONFIG.PuzzleMaxPartSize then
+		if not isInsideCharacter(target) and (candidate.info.ignoreSize or candidate.info.rule.ignoreSize or getMaxExtent(target) <= CONFIG.PuzzleMaxPartSize) then
 			local adornee = getAdorneePart(target)
 			if adornee then
 				valid[target] = adornee
@@ -844,7 +917,7 @@ local function updatePuzzleEsp()
 			end
 			if not covered then
 				accepted = accepted + 1
-				wanted[target] = { rule = candidate.info.rule, adornee = adornee, rank = accepted }
+				wanted[target] = { rule = candidate.info.rule, adornee = adornee, rank = accepted, forceVisible = candidate.info.forceVisible }
 			end
 		end
 	end
@@ -859,7 +932,7 @@ local function updatePuzzleEsp()
 	for target, want in pairs(wanted) do
 		local entry = puzzleEspCache[target]
 		if not entry then
-			entry = createPuzzleEntry(target, want.rule, want.adornee)
+			entry = createPuzzleEntry(target, want.rule, want.adornee, want.forceVisible)
 			puzzleEspCache[target] = entry
 		end
 		entry.billboard.Adornee = want.adornee
@@ -1131,13 +1204,22 @@ local function loadMapVoteScript()
 end
 
 -- ===== SURVIVOR: Color code =====
--- Path from Alpha Gui V13: workspace.Map.ColorCode.CodePositions.Clue.Note.Frame, children "1".."4" hold the clue Text.
+-- Path from Alpha Gui V13: ColorCode.CodePositions.Clue.Note.Frame, children "1".."4" hold the clue Text.
 local function readColorCode()
-	local node = workspace
-	for _, name in ipairs({ "Map", "ColorCode", "CodePositions", "Clue", "Note", "Frame" }) do
+	local node = nil
+	for root in pairs(index.roots.colorCode) do
+		if root.Parent then
+			node = root
+			break
+		end
+	end
+	if not node then
+		return nil, "No object named ColorCode found in workspace"
+	end
+	for _, name in ipairs({ "CodePositions", "Clue", "Note", "Frame" }) do
 		node = node:FindFirstChild(name)
 		if not node then
-			return nil, "Missing '" .. name .. "' on the path workspace.Map.ColorCode.CodePositions.Clue.Note.Frame"
+			return nil, "Missing '" .. name .. "' under ColorCode (expected CodePositions.Clue.Note.Frame)"
 		end
 	end
 
@@ -1238,7 +1320,7 @@ else
 end
 
 local MainTab = Window:CreateTab("Main", 4483362458)
-local BearTab = Window:CreateTab("BEAR", 4483362458)
+local BearTab = Window:CreateTab("BEAR", 17868011535) -- icon id taken from the Bear tab of Alpha Gui V13
 local SurvivorTab = Window:CreateTab("SURVIVOR", 4483362458)
 local EspTab = Window:CreateTab("ESP", 4483362458)
 
@@ -1287,6 +1369,18 @@ MainTab:CreateParagraph({
 MainTab:CreateParagraph({
 	Title = "Credits",
 	Content = "BEAR ultimate GUI by @totaalnajar",
+})
+
+MainTab:CreateButton({
+	Name = "Copy Discord",
+	Callback = function()
+		local clip = setclipboard or toclipboard
+		if typeof(clip) == "function" and pcall(clip, DISCORD_LINK) then
+			Rayfield:Notify({ Title = "Discord", Content = "Copied: " .. DISCORD_LINK, Duration = 3 })
+		else
+			Rayfield:Notify({ Title = "Discord", Content = "Clipboard unavailable: " .. DISCORD_LINK, Duration = 6 })
+		end
+	end,
 })
 
 -- BEAR Tab
