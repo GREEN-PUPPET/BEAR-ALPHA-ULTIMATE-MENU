@@ -1,6 +1,4 @@
 -- BEAR ultimate GUI (by @totaalnajar)
--- Nothing in the name lists below (teams, roles, puzzle words) was verified against the live game.
--- If roles or puzzle markers are wrong, edit CONFIG, ROLE_WORDS and PUZZLE_RULES.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -20,7 +18,6 @@ local SHUTDOWN_KEY = "__BearAlphaUltimateShutdown"
 
 local env = (typeof(getgenv) == "function" and getgenv()) or _G
 
--- ===== Settings =====
 local CONFIG = {
 	EspRefreshInterval = 0.5,
 	HitboxRefreshInterval = 0.25,
@@ -28,13 +25,16 @@ local CONFIG = {
 
 	StaminaInterval = 0.5,
 
-	-- Puzzle ESP (tunable limits, not game-derived)
+	AutoCheeseInterval = 0.5,
+	CheesePickupWait = 0.6,
+	AltarWait = 0.6,
+	TeleportHeight = 3,
+
 	PuzzleMaxPartSize = 25,
 	PuzzleMaxEntries = 40,
-	PuzzleMaxHighlights = 10, -- Roblox renders at most 31 Highlights at once; players use the rest
-	AncestorDepth = 3, -- how many parent names above a prompt/detector are read when classifying it
+	PuzzleMaxHighlights = 10,
+	AncestorDepth = 3,
 
-	-- Role detection
 	UseSpawnProximityFallback = true,
 	LobbySpawnRadius = 95,
 	BearMaxHealthThreshold = 150,
@@ -50,7 +50,6 @@ local function toSet(list)
 	return set
 end
 
--- ===== Cleanup of old instances =====
 local function getHiddenContainer()
 	if typeof(gethui) == "function" then
 		local ok, hui = pcall(gethui)
@@ -85,7 +84,6 @@ for _, parent in ipairs({ CoreGui, playerGui, guiContainer }) do
 end
 destroyNamed(playerGui, "ColorCodeGui")
 
--- ===== Load Rayfield =====
 local okRayfield, Rayfield = pcall(function()
 	return loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 end)
@@ -95,25 +93,26 @@ if not okRayfield or type(Rayfield) ~= "table" then
 end
 local rayfieldGui
 
--- ===== Executor capabilities =====
 local fireClick = typeof(fireclickdetector) == "function" and fireclickdetector or nil
 
--- ===== State =====
 local running = true
 local connections = {}
 
 local hitboxSize = 5
 local hitboxEnabled = false
-local useHitboxProxy = true -- true = welded proxy box (prevents HRP freeze), false = resize HRP directly
+local useHitboxProxy = true
 local bringSurvivorsEnabled = false
 local autoWireEnabled = false
 local infStaminaEnabled = false
 local playerEspEnabled = false
 local puzzleEspEnabled = false
+local autoCheeseEnabled = false
+local cheeseBusy = false
+local cheeseSessionDone = false
 
-local originalHitboxes = {} -- [BasePart] = { Size, Transparency, CanCollide, Massless }
-local hitboxProxies = {} -- [BasePart] = BasePart (proxy welded to HRP)
-local sprintModule = nil -- the game's sprint module table, found through getloadedmodules
+local originalHitboxes = {}
+local hitboxProxies = {}
+local sprintModule = nil
 local nextSprintSearch = 0
 local sprintNotified = false
 
@@ -142,13 +141,12 @@ local function getRootPart(char)
 	return char and char:FindFirstChild("HumanoidRootPart")
 end
 
--- ===== ESP storage =====
 local espStorage = Instance.new("Folder")
 espStorage.Name = legacyStorageName
 espStorage.Parent = guiContainer
 
-local playerEspCache = {} -- [Player] = { highlight, billboard, label }
-local puzzleEspCache = {} -- [Instance] = { highlight, billboard, label, restore }
+local playerEspCache = {}
+local puzzleEspCache = {}
 
 local ESP_COLORS = {
 	Bear = Color3.fromRGB(255, 50, 50),
@@ -171,7 +169,6 @@ local ROLE_COLORS = {
 	Waiting = ESP_COLORS.Waiting,
 }
 
--- ===== Name matching (whole words, not substrings) =====
 local tokenCache = {}
 local tokenCacheSize = 0
 
@@ -204,7 +201,7 @@ local PUZZLE_RULES = {
 	{ label = "TV Puzzle", color = ESP_COLORS.TV, words = { "tv", "television" } },
 	{ label = "Altar", color = ESP_COLORS.Altar, words = { "altar" } },
 	{ label = "Cheese", color = ESP_COLORS.Cheese, words = {} },
-	{ label = "Puzzle", color = ESP_COLORS.Puzzle, words = { "wire", "wires", "puzzle", "keypad", "fuse", "fuses", "lever", "generator" } },
+	{ label = "Puzzle", color = ESP_COLORS.Puzzle, words = { "wire", "wires", "puzzle", "keypad", "fuse", "fuses", "lever" } },
 	{ label = "Painting", color = ESP_COLORS.Painting, words = { "painting" }, names = { "Painting" }, ignoreSize = true },
 	{ label = "Pink Squash", color = ESP_COLORS.PinkSquash, words = { "pinksquash", "squash" }, names = { "PinkSquash" }, ignoreSize = true },
 	{ label = "Smoke", color = ESP_COLORS.Smoke, words = { "smoke" }, names = { "Smoke" }, ignoreSize = true },
@@ -307,7 +304,6 @@ local function classifyInteractable(inst)
 	return matchRule(tokens)
 end
 
--- ===== Workspace index =====
 local index = {
 	prompts = {},
 	clicks = {},
@@ -399,7 +395,6 @@ local function rebuildIndex()
 	end
 end
 
--- ===== Role detection =====
 local function roleFromString(text)
 	local lowered = string.lower(text)
 	for _, entry in ipairs(ROLE_WORDS) do
@@ -466,7 +461,6 @@ local function getPlayerRole(plr)
 	return "Survivor", ROLE_COLORS.Survivor, "fallback (no rule matched)"
 end
 
--- ===== BEAR: Hitbox Expander (Survivor side, freeze-safe) =====
 local function destroyProxyFor(hrp)
 	local proxy = hitboxProxies[hrp]
 	if proxy then
@@ -590,7 +584,6 @@ local function updateSurvivorHitboxes()
 	end
 end
 
--- ===== BEAR: Bring All Survivors =====
 local function bringAllSurvivorsStep()
 	if not bringSurvivorsEnabled then
 		return
@@ -618,7 +611,113 @@ local function bringAllSurvivorsStep()
 	end
 end
 
--- ===== SURVIVOR: Auto Wire Puzzle =====
+local function findCheeseAltarRoot()
+	for root in pairs(index.roots.cheeseAltar) do
+		if root.Parent and root:FindFirstChild("Items") and root:FindFirstChild("Base") then
+			return root
+		end
+	end
+	return nil
+end
+
+local function getTouchPoint(inst)
+	local detect = inst:FindFirstChild("Detect", true)
+	if detect and detect:IsA("BasePart") then
+		return detect.Position
+	end
+	if inst:IsA("BasePart") then
+		return inst.Position
+	end
+	if inst:IsA("Model") then
+		return inst:GetPivot().Position
+	end
+	return nil
+end
+
+local function runCheeseAltar()
+	local char = player.Character
+	local hrp = getRootPart(char)
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hrp or not hum or hum.Health <= 0 then
+		return false
+	end
+
+	local altar = findCheeseAltarRoot()
+	if not altar then
+		return false
+	end
+
+	local items = altar:FindFirstChild("Items")
+	local base = altar:FindFirstChild("Base")
+	local item = nil
+	if items then
+		for _, child in ipairs(items:GetChildren()) do
+			if child:IsA("Model") or child:IsA("BasePart") then
+				item = child
+				break
+			end
+		end
+	end
+
+	local cheesePoint = item and getTouchPoint(item)
+	local altarPoint = base and getTouchPoint(base)
+	if not cheesePoint or not altarPoint then
+		return false
+	end
+
+	local original = hrp.CFrame
+	local lift = Vector3.new(0, CONFIG.TeleportHeight, 0)
+
+	local function stillGoing()
+		return running and autoCheeseEnabled and player.Character == char and hum.Health > 0 and hrp.Parent ~= nil
+	end
+
+	local function teleportTo(point)
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.CFrame = CFrame.new(point + lift)
+	end
+
+	teleportTo(cheesePoint)
+	task.wait(CONFIG.CheesePickupWait)
+
+	if stillGoing() then
+		teleportTo(altarPoint)
+		task.wait(CONFIG.AltarWait)
+	end
+
+	if player.Character == char and hum.Health > 0 and hrp.Parent ~= nil then
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.CFrame = original
+	end
+	return true
+end
+
+local function autoCheeseStep()
+	local role, _, reason = getPlayerRole(player)
+	local onSurvivorSide = role == "Survivor" and string.sub(reason, 1, 8) ~= "fallback"
+	if not onSurvivorSide then
+		cheeseSessionDone = false
+		return
+	end
+	if cheeseSessionDone or cheeseBusy then
+		return
+	end
+
+	cheeseBusy = true
+	local ran = false
+	local ok, err = pcall(function()
+		ran = runCheeseAltar()
+	end)
+	cheeseBusy = false
+
+	if not ok then
+		cheeseSessionDone = true
+		warnOnce("auto cheese altar", "[BEAR] auto cheese altar error: " .. tostring(err))
+	elseif ran then
+		cheeseSessionDone = true
+	end
+end
+
 local wireRun = 0
 
 local function runAutoWire()
@@ -668,7 +767,6 @@ local function runAutoWire()
 	end)
 end
 
--- ===== SURVIVOR: Infinite Stamina =====
 local function findSprintModule()
 	if typeof(getloadedmodules) ~= "function" then
 		return nil
@@ -722,7 +820,6 @@ local function applySprintBoost()
 	end
 end
 
--- ===== ESP System =====
 local function destroyEspEntry(entry)
 	if entry.restore then
 		pcall(entry.restore)
@@ -940,9 +1037,6 @@ local function registerKnownPuzzles()
 			end
 		end
 	end
-	-- VHS / Memory: remote-only puzzle, no local solve state to read beyond presence.
-	-- ESP just marks the puzzle root once "Memory" exists under Map; the actual
-	-- correct/incorrect check happens server-side via the Event remote in MemoryQuestion.
 	for root in pairs(index.roots.memory) do
 		if root.Parent then
 			registerTarget(root, VHS_RULE, false)
@@ -1031,7 +1125,6 @@ local function updatePuzzleEsp()
 	end
 end
 
--- ===== MAIN: Fullbright =====
 local fullbrightEnabled = false
 local savedLighting = {}
 local fullbrightConnections = {}
@@ -1074,7 +1167,6 @@ local function setFullbright(enabled)
 	end
 end
 
--- ===== MAIN: Quidz earned HUD (movable) =====
 local UserInputService = game:GetService("UserInputService")
 local quidzHud = nil
 local quidzRun = 0
@@ -1207,7 +1299,6 @@ local function startQuidzHud()
 	end)
 end
 
--- ===== MAIN: Artic Valley helper =====
 local arcticBusy = false
 
 local function loadArcticHelper()
@@ -1251,7 +1342,6 @@ local function loadArcticHelper()
 	end)
 end
 
--- ===== MAIN: Map vote teleport script =====
 local mapVoteBusy = false
 
 local function loadMapVoteScript()
@@ -1291,7 +1381,6 @@ local function loadMapVoteScript()
 	end)
 end
 
--- ===== SURVIVOR: Auto Color Code Panel (from Bear [Alpha] Hub) =====
 local function openAutoColorCodePanel()
 	if not fireClick then
 		Rayfield:Notify({
@@ -1553,13 +1642,13 @@ local function openAutoColorCodePanel()
 	print("Bear [Alpha] Hub!: Color Code Script Executed")
 end
 
--- ===== Shutdown =====
 local function shutdown()
 	if not running then
 		return
 	end
 	running = false
 	autoWireEnabled = false
+	autoCheeseEnabled = false
 	hitboxEnabled = false
 	env.ColorCodeActive = false
 	wireRun = wireRun + 1
@@ -1594,7 +1683,6 @@ local function shutdown()
 end
 env[SHUTDOWN_KEY] = shutdown
 
--- ===== UI =====
 local Window = Rayfield:CreateWindow({
 	Name = "BEAR ultimate GUI",
 	Theme = {
@@ -1671,8 +1759,8 @@ local MainTab = Window:CreateTab("Main", 4483362458)
 local BearTab = Window:CreateTab("BEAR", 17868011535)
 local SurvivorTab = Window:CreateTab("SURVIVOR", 4483362458)
 local EspTab = Window:CreateTab("ESP", 4483362458)
+local AutomatedTab = Window:CreateTab("AUTOMATED", 4483362458)
 
--- Main Tab
 MainTab:CreateToggle({
 	Name = "Fullbright",
 	CurrentValue = false,
@@ -1731,7 +1819,6 @@ MainTab:CreateButton({
 	end,
 })
 
--- BEAR Tab
 BearTab:CreateSlider({
 	Name = "Hitbox size",
 	Range = { 2, 30 },
@@ -1778,7 +1865,6 @@ BearTab:CreateToggle({
 	end,
 })
 
--- SURVIVOR Tab
 SurvivorTab:CreateToggle({
 	Name = "Auto wire puzzle",
 	CurrentValue = false,
@@ -1821,7 +1907,6 @@ SurvivorTab:CreateToggle({
 	end,
 })
 
--- ESP Tab
 EspTab:CreateToggle({
 	Name = "Bear/survival esp",
 	CurrentValue = false,
@@ -1842,7 +1927,18 @@ EspTab:CreateToggle({
 	end,
 })
 
--- ===== Background work =====
+AutomatedTab:CreateToggle({
+	Name = "Auto cheese altar",
+	CurrentValue = false,
+	Flag = "AutoCheeseAltarToggle",
+	Callback = function(Value)
+		autoCheeseEnabled = Value
+		if not Value then
+			cheeseSessionDone = false
+		end
+	end,
+})
+
 track(workspace.DescendantAdded:Connect(indexInstance))
 track(workspace.DescendantRemoving:Connect(unindexInstance))
 task.spawn(rebuildIndex)
@@ -1890,5 +1986,14 @@ task.spawn(function()
 			safe("puzzle esp", updatePuzzleEsp)
 		end
 		task.wait(CONFIG.EspRefreshInterval)
+	end
+end)
+
+task.spawn(function()
+	while running do
+		if autoCheeseEnabled then
+			safe("auto cheese altar", autoCheeseStep)
+		end
+		task.wait(CONFIG.AutoCheeseInterval)
 	end
 end)
