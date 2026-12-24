@@ -1,3 +1,4 @@
+
 -- BEAR ultimate GUI (by @totaalnajar)
 
 local Players = game:GetService("Players")
@@ -29,6 +30,11 @@ local CONFIG = {
 	CheesePickupWait = 0.6,
 	AltarWait = 0.6,
 	TeleportHeight = 3,
+
+	FullbrightRange = 60, -- Roblox caps PointLight.Range at 60 studs
+	FullbrightBrightness = 1.5, -- uncalibrated; lower is dimmer
+	AutoBringDelay = 0.2,
+	AutoBringDistance = 2, -- studs from your root part; uncalibrated, raise it if survivors don't register as touching
 
 	PuzzleMaxPartSize = 25,
 	PuzzleMaxEntries = 40,
@@ -100,18 +106,17 @@ local connections = {}
 
 local hitboxSize = 5
 local hitboxEnabled = false
-local useHitboxProxy = true
 local bringSurvivorsEnabled = false
 local autoWireEnabled = false
 local infStaminaEnabled = false
 local playerEspEnabled = false
 local puzzleEspEnabled = false
 local autoCheeseEnabled = false
+local autoBringEnabled = false
 local cheeseBusy = false
 local cheeseSessionDone = false
 
 local originalHitboxes = {}
-local hitboxProxies = {}
 local sprintModule = nil
 local nextSprintSearch = 0
 local sprintNotified = false
@@ -201,7 +206,6 @@ local PUZZLE_RULES = {
 	{ label = "TV Puzzle", color = ESP_COLORS.TV, words = { "tv", "television" } },
 	{ label = "Altar", color = ESP_COLORS.Altar, words = { "altar" } },
 	{ label = "Cheese", color = ESP_COLORS.Cheese, words = {} },
-	{ label = "Puzzle", color = ESP_COLORS.Puzzle, words = { "wire", "wires", "puzzle", "keypad", "fuse", "fuses", "lever" } },
 	{ label = "Painting", color = ESP_COLORS.Painting, words = { "painting" }, names = { "Painting" }, ignoreSize = true },
 	{ label = "Pink Squash", color = ESP_COLORS.PinkSquash, words = { "pinksquash", "squash" }, names = { "PinkSquash" }, ignoreSize = true },
 	{ label = "Smoke", color = ESP_COLORS.Smoke, words = { "smoke" }, names = { "Smoke" }, ignoreSize = true },
@@ -461,23 +465,7 @@ local function getPlayerRole(plr)
 	return "Survivor", ROLE_COLORS.Survivor, "fallback (no rule matched)"
 end
 
-local function destroyProxyFor(hrp)
-	local proxy = hitboxProxies[hrp]
-	if proxy then
-		pcall(function()
-			proxy:Destroy()
-		end)
-		hitboxProxies[hrp] = nil
-	end
-end
-
-local function clearAllProxies()
-	for hrp in pairs(hitboxProxies) do
-		destroyProxyFor(hrp)
-	end
-end
-
-local function restoreRootPartOnly(part)
+local function restoreHitboxPart(part)
 	local saved = originalHitboxes[part]
 	if saved then
 		pcall(function()
@@ -492,44 +480,10 @@ local function restoreRootPartOnly(part)
 	end
 end
 
-local function restoreHitboxPart(part)
-	destroyProxyFor(part)
-	restoreRootPartOnly(part)
-end
-
 local function clearAllHitboxes()
 	for part in pairs(originalHitboxes) do
-		restoreRootPartOnly(part)
+		restoreHitboxPart(part)
 	end
-	clearAllProxies()
-end
-
-local function ensureProxy(hrp, sizeStuds)
-	local proxy = hitboxProxies[hrp]
-	if not proxy or not proxy.Parent then
-		proxy = Instance.new("Part")
-		proxy.Name = "BearHitboxProxy"
-		proxy.Shape = Enum.PartType.Block
-		proxy.Anchored = false
-		proxy.CanCollide = false
-		proxy.CanTouch = false
-		proxy.CanQuery = true
-		proxy.Massless = true
-		proxy.Material = Enum.Material.ForceField
-		proxy.Color = Color3.fromRGB(255, 70, 70)
-		proxy.CFrame = hrp.CFrame
-		proxy.Parent = espStorage
-
-		local weld = Instance.new("WeldConstraint")
-		weld.Part0 = hrp
-		weld.Part1 = proxy
-		weld.Parent = proxy
-
-		hitboxProxies[hrp] = proxy
-	end
-
-	proxy.Size = Vector3.new(sizeStuds, sizeStuds, sizeStuds)
-	proxy.Transparency = 0.75
 end
 
 local function updateSurvivorHitboxes()
@@ -548,38 +502,26 @@ local function updateSurvivorHitboxes()
 
 			if role == "Survivor" and hrp and hrp:IsA("BasePart") and hum and hum.Health > 0 then
 				activeTargets[hrp] = true
-
-				if useHitboxProxy then
-					restoreRootPartOnly(hrp)
-					pcall(ensureProxy, hrp, hitboxSize)
-				else
-					destroyProxyFor(hrp)
-					if not originalHitboxes[hrp] then
-						originalHitboxes[hrp] = {
-							Size = hrp.Size,
-							Transparency = hrp.Transparency,
-							CanCollide = hrp.CanCollide,
-							Massless = hrp.Massless,
-						}
-					end
-					pcall(function()
-						hrp.Size = Vector3.new(hitboxSize, hitboxSize, hitboxSize)
-						hrp.Transparency = 0.75
-						hrp.CanCollide = false
-					end)
+				if not originalHitboxes[hrp] then
+					originalHitboxes[hrp] = {
+						Size = hrp.Size,
+						Transparency = hrp.Transparency,
+						CanCollide = hrp.CanCollide,
+						Massless = hrp.Massless,
+					}
 				end
+				pcall(function()
+					hrp.Size = Vector3.new(hitboxSize, hitboxSize, hitboxSize)
+					hrp.Transparency = 0.75
+					hrp.CanCollide = false
+				end)
 			end
 		end
 	end
 
 	for part in pairs(originalHitboxes) do
 		if not activeTargets[part] then
-			restoreRootPartOnly(part)
-		end
-	end
-	for hrp in pairs(hitboxProxies) do
-		if not activeTargets[hrp] then
-			destroyProxyFor(hrp)
+			restoreHitboxPart(part)
 		end
 	end
 end
@@ -608,6 +550,41 @@ local function bringAllSurvivorsStep()
 				end)
 			end
 		end
+	end
+end
+
+local function autoBringBearStep()
+	local char = player.Character
+	local myHrp = getRootPart(char)
+	local myHum = char and char:FindFirstChildOfClass("Humanoid")
+	if not myHrp or not myHum or myHum.Health <= 0 then
+		return
+	end
+	if getPlayerRole(player) ~= "Bear" then
+		return
+	end
+
+	local survivors = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player and getPlayerRole(plr) == "Survivor" then
+			local theirChar = plr.Character
+			local hrp = getRootPart(theirChar)
+			local hum = theirChar and theirChar:FindFirstChildOfClass("Humanoid")
+			if hrp and hrp:IsA("BasePart") and hum and hum.Health > 0 then
+				survivors[#survivors + 1] = hrp
+			end
+		end
+	end
+
+	local count = #survivors
+	for i, hrp in ipairs(survivors) do
+		-- spread survivors on a ring around you so they touch you without stacking on one spot
+		local angle = ((i - 1) / count) * math.pi * 2
+		local offset = Vector3.new(math.cos(angle), 0, math.sin(angle)) * CONFIG.AutoBringDistance
+		pcall(function()
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			hrp.CFrame = CFrame.new(myHrp.Position + offset) * hrp.CFrame.Rotation
+		end)
 	end
 end
 
@@ -1126,16 +1103,36 @@ local function updatePuzzleEsp()
 end
 
 local fullbrightEnabled = false
-local savedLighting = {}
-local fullbrightConnections = {}
-local FULLBRIGHT = { ClockTime = 14, Brightness = 5, FogEnd = 100000 }
+local fullbrightLight = nil
+local fullbrightCharConnection = nil
 
-local function applyFullbright()
-	for prop, value in pairs(FULLBRIGHT) do
-		if Lighting[prop] ~= value then
-			Lighting[prop] = value
-		end
+local function removeFullbrightLight()
+	if fullbrightLight then
+		pcall(function()
+			fullbrightLight:Destroy()
+		end)
+		fullbrightLight = nil
 	end
+end
+
+local function attachFullbrightLight(char)
+	removeFullbrightLight()
+	if not char then
+		return
+	end
+	local hrp = char:FindFirstChild("HumanoidRootPart") or char:WaitForChild("HumanoidRootPart", 5)
+	if not hrp or not fullbrightEnabled then
+		return
+	end
+	removeFullbrightLight() -- a second attach may have finished while waiting
+	local light = Instance.new("PointLight")
+	light.Name = "BearFullbrightLight"
+	light.Range = CONFIG.FullbrightRange
+	light.Brightness = CONFIG.FullbrightBrightness
+	light.Color = Color3.fromRGB(255, 244, 225)
+	light.Shadows = false
+	light.Parent = hrp
+	fullbrightLight = light
 end
 
 local function setFullbright(enabled)
@@ -1143,27 +1140,17 @@ local function setFullbright(enabled)
 		return
 	end
 	fullbrightEnabled = enabled
+	if fullbrightCharConnection then
+		fullbrightCharConnection:Disconnect()
+		fullbrightCharConnection = nil
+	end
 	if enabled then
-		for prop in pairs(FULLBRIGHT) do
-			savedLighting[prop] = Lighting[prop]
-		end
-		applyFullbright()
-		for prop in pairs(FULLBRIGHT) do
-			fullbrightConnections[#fullbrightConnections + 1] = Lighting:GetPropertyChangedSignal(prop):Connect(function()
-				if fullbrightEnabled then
-					applyFullbright()
-				end
-			end)
-		end
+		task.spawn(attachFullbrightLight, player.Character)
+		fullbrightCharConnection = player.CharacterAdded:Connect(function(char)
+			task.spawn(attachFullbrightLight, char)
+		end)
 	else
-		for _, connection in ipairs(fullbrightConnections) do
-			connection:Disconnect()
-		end
-		table.clear(fullbrightConnections)
-		for prop, value in pairs(savedLighting) do
-			Lighting[prop] = value
-		end
-		table.clear(savedLighting)
+		removeFullbrightLight()
 	end
 end
 
@@ -1649,6 +1636,7 @@ local function shutdown()
 	running = false
 	autoWireEnabled = false
 	autoCheeseEnabled = false
+	autoBringEnabled = false
 	hitboxEnabled = false
 	env.ColorCodeActive = false
 	wireRun = wireRun + 1
@@ -1845,18 +1833,6 @@ BearTab:CreateToggle({
 })
 
 BearTab:CreateToggle({
-	Name = "Proxy Hitbox (No Freeze)",
-	CurrentValue = true,
-	Flag = "SurvivorHitboxProxyToggle",
-	Callback = function(Value)
-		useHitboxProxy = Value
-		if hitboxEnabled then
-			safe("hitbox", updateSurvivorHitboxes)
-		end
-	end,
-})
-
-BearTab:CreateToggle({
 	Name = "Bring all survivors",
 	CurrentValue = false,
 	Flag = "BringAllSurvivorsToggle",
@@ -1939,6 +1915,15 @@ AutomatedTab:CreateToggle({
 	end,
 })
 
+AutomatedTab:CreateToggle({
+	Name = "Auto bring survivors (Bear)",
+	CurrentValue = false,
+	Flag = "AutoBringSurvivorsToggle",
+	Callback = function(Value)
+		autoBringEnabled = Value
+	end,
+})
+
 track(workspace.DescendantAdded:Connect(indexInstance))
 track(workspace.DescendantRemoving:Connect(unindexInstance))
 task.spawn(rebuildIndex)
@@ -1970,7 +1955,7 @@ task.spawn(function()
 	while running do
 		if hitboxEnabled then
 			safe("hitbox", updateSurvivorHitboxes)
-		elseif next(originalHitboxes) ~= nil or next(hitboxProxies) ~= nil then
+		elseif next(originalHitboxes) ~= nil then
 			clearAllHitboxes()
 		end
 		task.wait(CONFIG.HitboxRefreshInterval)
@@ -1995,5 +1980,14 @@ task.spawn(function()
 			safe("auto cheese altar", autoCheeseStep)
 		end
 		task.wait(CONFIG.AutoCheeseInterval)
+	end
+end)
+
+task.spawn(function()
+	while running do
+		if autoBringEnabled then
+			safe("auto bring survivors", autoBringBearStep)
+		end
+		task.wait(CONFIG.AutoBringDelay)
 	end
 end)
