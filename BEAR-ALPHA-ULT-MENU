@@ -1,4 +1,3 @@
-
 -- BEAR ultimate GUI (by @totaalnajar)
 
 local Players = game:GetService("Players")
@@ -29,10 +28,12 @@ local CONFIG = {
 	AutoCheeseInterval = 0.5,
 	CheesePickupWait = 0.6,
 	AltarWait = 0.6,
-	TeleportHeight = 3,
+	TeleportHeight = 0,
 
 	FullbrightRange = 60, -- Roblox caps PointLight.Range at 60 studs
 	FullbrightBrightness = 1.5, -- uncalibrated; lower is dimmer
+	DayClockTime = 14,
+	DayFogEnd = 100000,
 	AutoBringDelay = 0.2,
 	AutoBringDistance = 2, -- studs from your root part; uncalibrated, raise it if survivors don't register as touching
 
@@ -206,7 +207,7 @@ local PUZZLE_RULES = {
 	{ label = "TV Puzzle", color = ESP_COLORS.TV, words = { "tv", "television" } },
 	{ label = "Altar", color = ESP_COLORS.Altar, words = { "altar" } },
 	{ label = "Cheese", color = ESP_COLORS.Cheese, words = {} },
-	{ label = "Painting", color = ESP_COLORS.Painting, words = { "painting" }, names = { "Painting" }, ignoreSize = true },
+	{ label = "Painting", color = ESP_COLORS.Painting, words = {}, ignoreSize = true },
 	{ label = "Pink Squash", color = ESP_COLORS.PinkSquash, words = { "pinksquash", "squash" }, names = { "PinkSquash" }, ignoreSize = true },
 	{ label = "Smoke", color = ESP_COLORS.Smoke, words = { "smoke" }, names = { "Smoke" }, ignoreSize = true },
 	{ label = "VHS", color = ESP_COLORS.VHS, words = { "memory", "vhs", "tape" }, names = { "Memory" }, ignoreSize = true },
@@ -967,9 +968,9 @@ local function createPuzzleEntry(target, rule, adornee, forceVisible)
 	return entry
 end
 
-local function registerTarget(target, rule, forceVisible)
+local function registerTarget(target, rule, forceVisible, prompt)
 	if target and (target:IsA("BasePart") or target:IsA("Model")) and not puzzleTargets[target] then
-		puzzleTargets[target] = { rule = rule, forceVisible = forceVisible, ignoreSize = true }
+		puzzleTargets[target] = { rule = rule, forceVisible = forceVisible, ignoreSize = true, prompt = prompt }
 	end
 end
 
@@ -997,7 +998,11 @@ local function registerKnownPuzzles()
 			local models = root:FindFirstChild("Models")
 			if models then
 				for _, model in ipairs(models:GetChildren()) do
-					registerTarget(model:FindFirstChild("Painting"), PAINTING_RULE, true)
+					local painting = model:FindFirstChild("Painting")
+					local detector = painting and model:FindFirstChildWhichIsA("ClickDetector", true)
+					if detector then
+						registerTarget(painting, PAINTING_RULE, true, detector)
+					end
 				end
 			end
 		end
@@ -1135,6 +1140,59 @@ local function attachFullbrightLight(char)
 	fullbrightLight = light
 end
 
+local savedLighting = {}
+local dayConnections = {}
+local savedAtmosphere = nil
+
+local function applyDay()
+	if Lighting.ClockTime ~= CONFIG.DayClockTime then
+		Lighting.ClockTime = CONFIG.DayClockTime
+	end
+	if Lighting.FogEnd ~= CONFIG.DayFogEnd then
+		Lighting.FogEnd = CONFIG.DayFogEnd
+	end
+end
+
+local function enableDay()
+	savedLighting.ClockTime = Lighting.ClockTime
+	savedLighting.FogEnd = Lighting.FogEnd
+	local atmosphere = Lighting:FindFirstChildOfClass("Atmosphere")
+	if atmosphere then
+		savedAtmosphere = { instance = atmosphere, Density = atmosphere.Density, Haze = atmosphere.Haze }
+		atmosphere.Density = 0
+		atmosphere.Haze = 0
+	end
+	applyDay()
+	for _, prop in ipairs({ "ClockTime", "FogEnd" }) do
+		dayConnections[#dayConnections + 1] = Lighting:GetPropertyChangedSignal(prop):Connect(function()
+			if fullbrightEnabled then
+				applyDay()
+			end
+		end)
+	end
+end
+
+local function disableDay()
+	for _, connection in ipairs(dayConnections) do
+		connection:Disconnect()
+	end
+	table.clear(dayConnections)
+	pcall(function()
+		if savedLighting.ClockTime ~= nil then
+			Lighting.ClockTime = savedLighting.ClockTime
+		end
+		if savedLighting.FogEnd ~= nil then
+			Lighting.FogEnd = savedLighting.FogEnd
+		end
+		if savedAtmosphere and savedAtmosphere.instance.Parent then
+			savedAtmosphere.instance.Density = savedAtmosphere.Density
+			savedAtmosphere.instance.Haze = savedAtmosphere.Haze
+		end
+	end)
+	table.clear(savedLighting)
+	savedAtmosphere = nil
+end
+
 local function setFullbright(enabled)
 	if enabled == fullbrightEnabled then
 		return
@@ -1149,8 +1207,10 @@ local function setFullbright(enabled)
 		fullbrightCharConnection = player.CharacterAdded:Connect(function(char)
 			task.spawn(attachFullbrightLight, char)
 		end)
+		enableDay()
 	else
 		removeFullbrightLight()
+		disableDay()
 	end
 end
 
