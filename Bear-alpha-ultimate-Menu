@@ -40,6 +40,7 @@ local CONFIG = {
 	PuzzleMaxPartSize = 25,
 	PuzzleMaxEntries = 40,
 	PuzzleMaxHighlights = 10,
+	PinkMaxTargets = 4,
 	AncestorDepth = 3,
 
 	UseSpawnProximityFallback = true,
@@ -166,7 +167,8 @@ local ESP_COLORS = {
 	Painting = Color3.fromRGB(255, 140, 0),
 	PinkSquash = Color3.fromRGB(255, 105, 180),
 	Smoke = Color3.fromRGB(200, 200, 200),
-	VHS = Color3.fromRGB(150, 0, 255),
+	Tv = Color3.fromRGB(70, 150, 255),
+	Tape = Color3.fromRGB(255, 225, 65),
 }
 
 local ROLE_COLORS = {
@@ -208,9 +210,10 @@ local PUZZLE_RULES = {
 	{ label = "Altar", color = ESP_COLORS.Altar, words = { "altar" } },
 	{ label = "Cheese", color = ESP_COLORS.Cheese, words = {} },
 	{ label = "Painting", color = ESP_COLORS.Painting, words = {}, ignoreSize = true },
-	{ label = "Pink Squash", color = ESP_COLORS.PinkSquash, words = { "pinksquash", "squash" }, names = { "PinkSquash" }, ignoreSize = true },
-	{ label = "Smoke", color = ESP_COLORS.Smoke, words = { "smoke" }, names = { "Smoke" }, ignoreSize = true },
-	{ label = "VHS", color = ESP_COLORS.VHS, words = { "memory", "vhs", "tape" }, names = { "Memory" }, ignoreSize = true },
+	{ label = "Pink Squash", color = ESP_COLORS.PinkSquash, words = {}, ignoreSize = true },
+	{ label = "Smoke", color = ESP_COLORS.Smoke, words = {}, ignoreSize = true },
+	{ label = "TV", color = ESP_COLORS.Tv, words = {}, ignoreSize = true },
+	{ label = "TV Tape", color = ESP_COLORS.Tape, words = {}, ignoreSize = true },
 }
 for _, rule in ipairs(PUZZLE_RULES) do
 	rule.set = toSet(rule.words)
@@ -230,7 +233,8 @@ local CHEESE_RULE = ruleByLabel("Cheese")
 local PAINTING_RULE = ruleByLabel("Painting")
 local PINK_SQUASH_RULE = ruleByLabel("Pink Squash")
 local SMOKE_RULE = ruleByLabel("Smoke")
-local VHS_RULE = ruleByLabel("VHS")
+local TV_RULE = ruleByLabel("TV")
+local TAPE_RULE = ruleByLabel("TV Tape")
 
 local EXCLUDE_WORDS = toSet({ "door", "vote" })
 
@@ -342,7 +346,7 @@ end
 
 local function indexInstance(inst)
 	local rootKind = KNOWN_ROOTS[inst.Name]
-	if rootKind and (rootKind == "colorCode" or rootKind == "cheeseAltar" or inst:IsA("Model")) then
+	if rootKind and (rootKind == "colorCode" or rootKind == "cheeseAltar" or inst:IsA("Model") or (rootKind ~= "wire" and inst:IsA("Folder"))) then
 		index.roots[rootKind][inst] = true
 	end
 
@@ -974,6 +978,57 @@ local function registerTarget(target, rule, forceVisible, prompt)
 	end
 end
 
+local function isPinkCollected(target)
+	if target:GetAttribute("Collected") == true then
+		return true
+	end
+	local gui = target:FindFirstChild("Pinkgui")
+	return gui ~= nil and gui:IsA("BillboardGui") and gui.Enabled == false
+end
+
+local function syncPinkSquash()
+	local roots = {}
+	for root in pairs(index.roots.pinkSquash) do
+		if root.Parent then
+			roots[#roots + 1] = root
+		end
+	end
+	table.sort(roots, function(a, b)
+		return a:GetFullName() < b:GetFullName()
+	end)
+
+	local selected = {}
+	local count = 0
+	local seen = {}
+	for _, root in ipairs(roots) do
+		for _, child in ipairs(root:GetChildren()) do
+			if count >= CONFIG.PinkMaxTargets then
+				break
+			end
+			if (child:IsA("Model") or child:IsA("BasePart")) and not isPinkCollected(child) then
+				local pos = getTargetPosition(child)
+				local key = pos and string.format("%d_%d_%d", math.floor(pos.X / 2 + 0.5), math.floor(pos.Y / 2 + 0.5), math.floor(pos.Z / 2 + 0.5))
+				if not key or not seen[key] then
+					if key then
+						seen[key] = true
+					end
+					selected[child] = true
+					count = count + 1
+				end
+			end
+		end
+	end
+
+	for target, info in pairs(puzzleTargets) do
+		if info.rule == PINK_SQUASH_RULE and not selected[target] then
+			puzzleTargets[target] = nil
+		end
+	end
+	for target in pairs(selected) do
+		registerTarget(target, PINK_SQUASH_RULE, false)
+	end
+end
+
 local function registerKnownPuzzles()
 	for root in pairs(index.roots.colorCode) do
 		if root.Parent then
@@ -1007,11 +1062,7 @@ local function registerKnownPuzzles()
 			end
 		end
 	end
-	for root in pairs(index.roots.pinkSquash) do
-		if root.Parent then
-			registerTarget(root:FindFirstChild("Pink"), PINK_SQUASH_RULE, true)
-		end
-	end
+	syncPinkSquash()
 	for root in pairs(index.roots.smoke) do
 		if root.Parent then
 			for _, child in ipairs(root:GetChildren()) do
@@ -1021,7 +1072,11 @@ local function registerKnownPuzzles()
 	end
 	for root in pairs(index.roots.memory) do
 		if root.Parent then
-			registerTarget(root, VHS_RULE, false)
+			registerTarget(root:FindFirstChild("Base"), TV_RULE, false)
+			local item = root:FindFirstChild("Item")
+			if item then
+				registerTarget(item:FindFirstChild("DisplayTape") or item:FindFirstChild("Detect"), TAPE_RULE, false)
+			end
 		end
 	end
 end
